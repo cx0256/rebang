@@ -1,59 +1,54 @@
 {
-  "name": "momoyu-frontend",
-  "version": "1.0.0",
-  "description": "热榜前端项目",
+  "name": "freebie-radar",
+  "version": "1.1.14",
   "private": true,
-  "scripts": {
-    "build": "nuxt build",
-    "dev": "nuxt dev",
-    "generate": "nuxt generate",
-    "preview": "nuxt preview",
-    "postinstall": "nuxt prepare",
-    "lint": "eslint .",
-    "lint:fix": "eslint . --fix",
-    "type-check": "nuxt typecheck"
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
   },
-  "devDependencies": {
-    "@nuxt/devtools": "latest",
-    "@nuxt/eslint-config": "^0.2.0",
-    "@nuxt/icon": "^1.0.0",
-    "@nuxt/ui": "^2.11.1",
-    "@nuxtjs/color-mode": "^3.3.2",
-    "@types/node": "^20.10.5",
-    "eslint": "^8.56.0",
-    "nuxt": "^3.8.4",
-    "typescript": "^5.3.3",
-    "vue-tsc": "^2.2.10"
+  "scripts": {
+    "dev": "tsx watch src/server/index.ts",
+    "dev:web": "vite",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx src/server/index.ts",
+    "migrate": "tsx src/server/migrate.ts",
+    "collect": "tsx src/server/cli.ts collect",
+    "daily": "tsx src/server/cli.ts daily",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "i18n:check": "node --no-warnings scripts/i18n-check.mjs",
+    "benchmark": "node --no-warnings scripts/benchmark.mjs",
+    "diagnose": "tsx src/server/cli.ts diagnose",
+    "obtain": "tsx src/server/cli.ts obtain",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
   },
   "dependencies": {
-    "@headlessui/vue": "^1.7.16",
-    "@heroicons/vue": "^2.0.18",
-    "@iconify-json/heroicons": "^1.2.2",
-    "@iconify-json/simple-icons": "^1.2.39",
-    "@nuxtjs/tailwindcss": "^6.8.4",
-    "@pinia/nuxt": "^0.5.1",
-    "@tailwindcss/forms": "^0.5.7",
-    "@tailwindcss/typography": "^0.5.10",
-    "@vueuse/core": "^10.7.0",
-    "@vueuse/nuxt": "^10.7.0",
-    "axios": "^1.6.2",
-    "dayjs": "^1.11.10",
-    "pinia": "^2.1.7",
-    "vue": "^3.3.13",
-    "vue-router": "^4.2.5"
+    "@hono/node-server": "^1.14.4",
+    "fast-xml-parser": "^4.5.3",
+    "hono": "^4.9.10",
+    "lucide-react": "^0.545.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "tsx": "^4.20.5",
+    "undici": "^8.12.4"
   },
-  "engines": {
-    "node": ">=18.0.0",
-    "npm": ">=8.0.0"
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.14",
+    "@types/node": "^24.5.2",
+    "@types/react": "^19.1.13",
+    "@types/react-dom": "^19.1.9",
+    "@vitejs/plugin-react": "^5.0.3",
+    "playwright": "^1.65.0",
+    "tailwindcss": "^4.1.14",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.7",
+    "vitepress": "^1.6.4"
   },
-  "keywords": [
-    "nuxt3",
-    "vue3",
-    "typescript",
-    "tailwindcss",
-    "热榜",
-    "热榜"
-  ],
-  "author": "MoMoYu Team",
-  "license": "MIT"
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
 }
