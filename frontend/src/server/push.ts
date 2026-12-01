@@ -9,6 +9,7 @@ import { KIND_LABEL, type ContentKind } from "./enrich/kind.ts";
 import { OBTAIN_LABEL } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { sendTelegram } from "./telegram.ts";
+import { resolvePushAffiliateNote } from "./affiliate.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
 import { isDealTier, type DealTier } from "../shared/deal-tier.ts";
@@ -789,7 +790,14 @@ export function parseAiMeta(aiRaw: string | null): { aiKeep: boolean | null; aiR
   }
 }
 
-export function itemBlock(sourceId: string, it: FreshItem, s: PushSettings, seq?: number, subHits: string[] = []): string[] {
+export function itemBlock(
+  sourceId: string,
+  it: FreshItem,
+  s: PushSettings,
+  seq?: number,
+  subHits: string[] = [],
+  affiliate?: { primaryUrl?: string; extraLines: string[] } | null,
+): string[] {
   const lines: string[] = [];
   const prefix = seq === undefined ? "" : seq + ". ";
   const meta: string[] = [sourceLabel(sourceId)];
@@ -812,7 +820,11 @@ export function itemBlock(sourceId: string, it: FreshItem, s: PushSettings, seq?
   lines.push("   " + meta.join(" · "));
   if (s.includeAiReason && it.aiReason) lines.push("   💡 " + it.aiReason);
   if (it.codes.length) lines.push("   码：" + it.codes.join(" / "));
-  lines.push("   " + it.url);
+  if (affiliate?.extraLines?.length) {
+    lines.push(...affiliate.extraLines);
+  } else {
+    lines.push("   " + (affiliate?.primaryUrl || it.url));
+  }
   return lines;
 }
 
@@ -925,7 +937,8 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
           ? "🔥 [高价值] · "
           : "⚡ 新动态 · ";
     const prefix = route?.header ? route.header + " · " : s.customHeader ? s.customHeader + " · " : tierPrefix;
-    const lines = [prefix + reason, "", ...itemBlock(sourceId, it, s, undefined, subHits)];
+    const affiliate = await resolvePushAffiliateNote(it.id, it.url, it.summary);
+    const lines = [prefix + reason, "", ...itemBlock(sourceId, it, s, undefined, subHits, affiliate)];
     const text = lines.join("\n");
     try {
       await sendTelegram(text);
@@ -1130,13 +1143,15 @@ status: string;
   if (!take.length) return 0;
 
   const blocks: string[] = [];
-  take.forEach((q, i) => {
+  for (let i = 0; i < take.length; i += 1) {
+    const q = take[i]!;
     if (hasRoutes && q.route) {
       blocks.push(`[${q.route.header || q.route.name}]`);
     }
-    blocks.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? []));
+    const affiliate = await resolvePushAffiliateNote(q.id, q.item.url, q.item.summary);
+    blocks.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? [], affiliate));
     blocks.push("");
-  });
+  }
   const batchTitle = s.customHeader
     ? `${s.customHeader} · 汇总 ${take.length} 条`
     : `📦 本轮新发现 ${take.length} 条`;

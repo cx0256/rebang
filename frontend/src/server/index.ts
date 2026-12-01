@@ -23,10 +23,13 @@ import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { ensurePriceHistoryBootstrapped } from "./enrich/price-history.ts";
+import { ensureDealFacetsBootstrapped } from "./enrich/deal-facets.ts";
 
 migrate();
 ensureSources();
 ensurePriceHistoryBootstrapped();
+const facetsBackfilled = ensureDealFacetsBootstrapped();
+if (facetsBackfilled) console.log(`[facets] 已回填 ${facetsBackfilled} 条实物福利的平台与渠道标签`);
 const rerouted = reconcileFixedSourceCategories();
 if (rerouted) console.log(`[sources] 固定分类已重整 ${rerouted} 条历史资源（未触发 AI 或推送）`);
 // 上次进程意外退出可能遗留 status='running' 的记录，启动时收口

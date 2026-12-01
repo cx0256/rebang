@@ -655,6 +655,32 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_items_product_key ON items(product_key);
   CREATE INDEX IF NOT EXISTS idx_items_price_signal ON items(price_signal);
   `,
+
+  /* 折淘客多平台返利转链缓存表 */
+  `
+  CREATE TABLE IF NOT EXISTS affiliate_link_cache (
+    cache_key      TEXT PRIMARY KEY,
+    platform       TEXT NOT NULL,
+    source_input   TEXT NOT NULL,
+    resolved_url   TEXT,
+    converted_url  TEXT,
+    converted_tkl  TEXT,
+    title          TEXT,
+    price          TEXT,
+    commission     TEXT,
+    extra_json     TEXT,
+    created_at     TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_affiliate_cache_time ON affiliate_link_cache(created_at DESC);
+  `,
+
+  /* 实物福利双维度分类：平台（京东/淘宝/拼多多/外卖团购/其他）与渠道（好单/微博/酷安/赚客吧/小嘀咕/豆瓣/其他） */
+  `
+  ALTER TABLE items ADD COLUMN deal_platform TEXT;
+  ALTER TABLE items ADD COLUMN deal_channel TEXT;
+  CREATE INDEX IF NOT EXISTS idx_items_deal_platform ON items(deal_platform);
+  CREATE INDEX IF NOT EXISTS idx_items_deal_channel ON items(deal_channel);
+  `,
 ];
 
 export function dbPath(): string {

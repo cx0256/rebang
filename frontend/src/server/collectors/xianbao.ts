@@ -279,3 +279,163 @@ export const xianbaoCollector: Collector = {
     };
   },
 };
+
+/* ------------------------------------------------------------------ *
+ * 2 秒极速增量轮询（基于 push.json ETag 304 + 10s v1/feed 补齐，零 429 风险）
+ * ------------------------------------------------------------------ */
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+const realtimeState = {
+  pushEtag: "",
+  pushLastModified: "",
+  seenIds: new Set<string>(),
+  lastFeedAt: 0,
+  backoffUntil: 0,
+};
+
+function mapPushItemToRaw(it: PushJsonItem): RawItem | null {
+  const id = it?.id !== undefined && it?.id !== null ? String(it.id).trim() : "";
+  const title = cleanText(String(it?.title ?? ""), 200);
+  if (!id || !title) return null;
+  const catename = cleanText(String(it?.catename ?? ""), 40);
+  const summaryParts: string[] = [];
+  if (catename) summaryParts.push(`[${catename}]`);
+  const plain = cleanText(String(it?.content ?? ""), 280);
+  if (plain) summaryParts.push(plain);
+  const content = htmlToReadableContent(it?.content_html, it?.content);
+  const imageUrl = extractFirstImage(it?.content_html);
+  return {
+    externalId: id,
+    url: toAbsoluteUrl(it?.url),
+    title,
+    summary: summaryParts.join(" ").slice(0, 320) || null,
+    content,
+    imageUrl,
+    author: it?.louzhu ? cleanText(String(it.louzhu), 40) : catename || "线报酷",
+    publishedAt: toIsoSeconds(it?.shijianchuo),
+    tags: ["xianbao", ...(catename ? [catename] : [])],
+    categoryHint: "offline",
+    raw: {
+      source: "push.json",
+      cateid: it?.cateid,
+      catename,
+      price: it?.price ?? null,
+      comments: it?.comments ?? 0,
+    },
+  };
+}
+
+function mapFeedItemToRaw(it: V1FeedItem): RawItem | null {
+  const id = it?.id !== undefined && it?.id !== null ? String(it.id).trim() : "";
+  const title = cleanText(String(it?.title ?? ""), 200);
+  if (!id || !title) return null;
+  const catename = cleanText(String(it?.category?.name ?? ""), 40);
+  const plain = cleanText(String(it?.content ?? ""), 320);
+  const summary = [catename ? `[${catename}]` : "", plain].filter(Boolean).join(" ").slice(0, 320);
+  return {
+    externalId: id,
+    url: toAbsoluteUrl(it?.url),
+    title,
+    summary: summary || null,
+    content: plain || null,
+    author: it?.author ? cleanText(String(it.author), 40) : catename || "线报酷",
+    publishedAt: toIsoSeconds(it?.published_at),
+    tags: ["xianbao", ...(catename ? [catename] : [])],
+    categoryHint: "offline",
+    raw: {
+      source: "v1/feed",
+      cateid: it?.category?.id,
+      catename,
+      price: it?.price ?? null,
+      comments: it?.comments ?? 0,
+    },
+  };
+}
+
+/**
+ * 极速增量拉取（设计给每 2 秒调用一次）：
+ * - push.json 走 ETag / If-Modified-Since 条件请求，无更新直接 304 零开销返回；
+ * - 每满 10 秒顺带拉一次 /api/v1/feed（每分钟仅 6 次，远低于官方 60次/分钟限流）；
+ * - 仅返回内存中尚未见过的新条目，避免反复走数据库去重。
+ */
+export async function fetchXianbaoRealtimeDelta(): Promise<RawItem[]> {
+  const now = Date.now();
+  if (now < realtimeState.backoffUntil) return [];
+
+  const fresh: RawItem[] = [];
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 6000);
+  try {
+    // 1) push.json（每 2s 条件请求，304 零流量）
+    const pushHeaders: Record<string, string> = {
+      "user-agent": UA,
+      referer: "https://new.xianbao.fun/",
+      accept: "application/json,*/*",
+    };
+    if (realtimeState.pushEtag) pushHeaders["if-none-match"] = realtimeState.pushEtag;
+    if (realtimeState.pushLastModified) pushHeaders["if-modified-since"] = realtimeState.pushLastModified;
+
+    const pushRes = await fetch("https://new.xianbao.fun/plus/json/push.json", {
+      headers: pushHeaders,
+      signal: ac.signal,
+    });
+    if (pushRes.status === 429) {
+      realtimeState.backoffUntil = Date.now() + 15_000;
+      return [];
+    }
+    if (pushRes.status === 200) {
+      const etag = pushRes.headers.get("etag");
+      const lm = pushRes.headers.get("last-modified");
+      if (etag) realtimeState.pushEtag = etag;
+      if (lm) realtimeState.pushLastModified = lm;
+      const list = (await pushRes.json().catch(() => null)) as PushJsonItem[] | null;
+      if (Array.isArray(list)) {
+        for (const it of list) {
+          const raw = mapPushItemToRaw(it);
+          if (!raw || realtimeState.seenIds.has(raw.externalId)) continue;
+          realtimeState.seenIds.add(raw.externalId);
+          fresh.push(raw);
+        }
+      }
+    }
+
+    // 2) 每 10 秒顺带拉一次 /api/v1/feed（官方 10s 缓存，60次/分上限，仅占 10% 配额）
+    if (now - realtimeState.lastFeedAt >= 10_000) {
+      realtimeState.lastFeedAt = now;
+      const feedRes = await fetch("https://new.xianbao.fun/api/v1/feed?page=1&pageSize=20", {
+        headers: {
+          "user-agent": UA,
+          referer: "https://new.xianbao.fun/",
+          accept: "application/json,*/*",
+        },
+        signal: ac.signal,
+      });
+      if (feedRes.status === 429) {
+        realtimeState.backoffUntil = Date.now() + 15_000;
+      } else if (feedRes.ok) {
+        const j = (await feedRes.json().catch(() => null)) as { data?: { items?: V1FeedItem[] } } | null;
+        const list = j?.data?.items;
+        if (Array.isArray(list)) {
+          for (const it of list) {
+            const raw = mapFeedItemToRaw(it);
+            if (!raw || realtimeState.seenIds.has(raw.externalId)) continue;
+            realtimeState.seenIds.add(raw.externalId);
+            fresh.push(raw);
+          }
+        }
+      }
+    }
+
+    // 控制内存去重集大小（保留最近 600 个 ID）
+    if (realtimeState.seenIds.size > 600) {
+      const keep = [...realtimeState.seenIds].slice(-300);
+      realtimeState.seenIds = new Set(keep);
+    }
+  } catch {
+    /* 瞬时网络抖动静默忽略，2s 后自动重试 */
+  } finally {
+    clearTimeout(timer);
+  }
+  return fresh;
+}

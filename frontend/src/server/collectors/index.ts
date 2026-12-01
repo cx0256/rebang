@@ -5,6 +5,7 @@ import { calibrateScoreByObtain, resolveDbMergeKey } from "../enrich/alias.ts";
 import { getAiSettings, matchesEntryNoise, shouldPassSourceToAi, shouldReview, type AiVerdict } from "../enrich/ai.ts";
 import { enqueueForAi, reviewFreshNow, setPostReviewHandler } from "../enrich/ai-queue.ts";
 import { isBlocked, loadActiveBlockRules } from "../enrich/blocklist.ts";
+import { classifyDealFacets } from "../../shared/deal-facets.ts";
 import { getRetention } from "../retention.ts";
 import { hasCookieConfiguredForSource } from "../cookie-store.ts";
 import { getPushSettings, pushInstant, pushReviewedByIds } from "../instant.ts";
@@ -154,8 +155,8 @@ export const SEEDS: SourceSeed[] = [
   { id: "xiaoheihe-search", name: "小黑盒 · 福利搜索", kind: "ingest", enabled: true, intervalSec: 3600, config: { keyword: "免费" } },
   // NGA 需登录态 Cookie（ngaPassportUid / ngaPassportCid）：fid=570 优惠信息购物指南，国内羊毛主阵地
   { id: "nga-deals", name: "NGA · 优惠信息购物指南", kind: "nga", enabled: true, intervalSec: 600, config: { fid: 570, forumName: "优惠信息购物指南" } },
-  // 线报酷（new.xianbao.fun）：官方免登录 JSON API，全量归入「实物福利（offline）」并由 AI 大模型智能分级与去噪
-  { id: "xianbao-fun", name: "线报酷 · 实物福利", kind: "xianbao", enabled: true, intervalSec: 300, config: { fixedCategory: "offline", categoryHint: "offline", limit: 40, includeShenghuo: true } },
+  // 线报酷（new.xianbao.fun）：官方免登录 JSON API，2 秒实时轮询 push.json + 60 秒全量补齐（含生活优惠）
+  { id: "xianbao-fun", name: "线报酷 · 实物福利", kind: "xianbao", enabled: true, intervalSec: 60, config: { fixedCategory: "offline", categoryHint: "offline", limit: 40, includeShenghuo: true } },
   // 570 / 613 / 498 同属「杂谈 > 消费电子 IT新闻 (436)」下的子版；613 拼车拼单、498 二手交易
   { id: "nga-carpool", name: "NGA · 分享活动买家互助（拼车拼单）", kind: "nga", enabled: true, intervalSec: 900, config: { fid: 613, forumName: "分享活动买家互助", categoryHint: "goods" } },
   { id: "nga-trade", name: "NGA · 二手交易", kind: "nga", enabled: true, intervalSec: 1200, config: { fid: 498, forumName: "二手交易", categoryHint: "trade" } },
@@ -259,7 +260,7 @@ export const SEEDS: SourceSeed[] = [
  *   - wait_ai（默认）：前 syncPrePushLimit 条同步过 AI 后再推，其余进后台队列并在审完后自动补推
  *   - instant_first（极速抢码）：按规则先推，需要审的进后台队列补审（审完通过且未推过可自动补推）
  */
-async function dispatchFresh(
+export async function dispatchFresh(
   sourceId: string,
   fresh: FreshItem[],
   log: (msg: string) => void = console.log,
@@ -729,10 +730,23 @@ const scoreCtx = {
               nextKind,
               scoreCtx,
             );
+        const facets =
+          nextClassification.category === "offline"
+            ? classifyDealFacets({
+                sourceId,
+                raw: e.raw,
+                title: e.title,
+                summary: e.summary,
+                url: e.url,
+                tags: e.tags,
+              })
+            : null;
         run(
           `UPDATE items SET url = ?, url_key = ?, title = ?, title_key = ?, summary = ?, author = ?, category = ?,
              tags = ?, base_score = ?, score = ?, expires_at = ?, published_at = ?, raw = ?, last_seen_at = ?,
              price = ?, is_free = ?,
+             deal_platform = COALESCE(?, deal_platform),
+             deal_channel = COALESCE(?, deal_channel),
              ai = COALESCE(?, ai),
              obtain = COALESCE(?, obtain),
              ai_keep = COALESCE(?, ai_keep),
@@ -758,6 +772,8 @@ const scoreCtx = {
           now,
           e.price,
           e.isFree ? 1 : 0,
+          facets?.platform ?? null,
+          facets?.channel ?? null,
           nextAiJson,
           nextObtain,
           verdict ? (verdict.keep ? 1 : 0) : null,
@@ -779,10 +795,21 @@ const scoreCtx = {
         }
       }
       try {
+        const insertFacets =
+          effectiveCategory === "offline"
+            ? classifyDealFacets({
+                sourceId,
+                raw: e.raw,
+                title: e.title,
+                summary: e.summary,
+                url: e.url,
+                tags: e.tags,
+              })
+            : null;
         const res = run(
 `INSERT INTO items (source_id, external_id, url, url_key, title, title_key, summary, author, category,
-             tags, base_score, score, expires_at, published_at, raw, status, ai, obtain, ai_keep, kind, ai_quality, image_url, content, codes, price, is_free, first_seen_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             tags, base_score, score, expires_at, published_at, raw, status, ai, obtain, ai_keep, kind, ai_quality, image_url, content, codes, price, is_free, deal_platform, deal_channel, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           sourceId,
           e.externalId,
           e.url,
@@ -809,6 +836,8 @@ const scoreCtx = {
           JSON.stringify(e.codes),
           e.price,
           e.isFree ? 1 : 0,
+          insertFacets?.platform ?? null,
+          insertFacets?.channel ?? null,
           now,
           now,
         );

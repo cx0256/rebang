@@ -12,6 +12,8 @@ export type Item = {
   kind?: string | null;
   ai_quality?: number | null;
   deal_tier?: DealTier | null;
+  deal_platform?: string | null;
+  deal_channel?: string | null;
   product_key?: string | null;
   unit_price?: number | null;
   price_unit?: string | null;

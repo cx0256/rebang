@@ -1,7 +1,8 @@
 import { config } from "./config.ts";
-import { all } from "./db.ts";
+import { all, get, run } from "./db.ts";
 import { hasCookieConfiguredForSource } from "./cookie-store.ts";
-import { runSource } from "./collectors/index.ts";
+import { ingestItems, runSource } from "./collectors/index.ts";
+import { fetchXianbaoRealtimeDelta } from "./collectors/xianbao.ts";
 
 /** 极简 5 段 cron 匹配：分 时 日 月 周；支持 * , - /。 */
 export function matchCron(expr: string, date: Date, utc = false): boolean {
@@ -87,13 +88,48 @@ export function startIntervalScheduler(task: {
   timer.unref?.();
   intervalTimer = timer;
   log(`[cron] interval scheduler started (tick=${tickMs}ms)`);
+  startXianbaoRealtimePoller(log);
 }
 
 let intervalTimer: NodeJS.Timeout | null = null;
+let xianbaoTimer: NodeJS.Timeout | null = null;
+
+/** 线报酷 2 秒极速实时轮询器（ETag 304 零废流量，仅在发现新条目时入库并触发 AI 审核与推送）。 */
+export function startXianbaoRealtimePoller(log: (m: string) => void = console.log): void {
+  if (xianbaoTimer) return;
+  try {
+    run("UPDATE sources SET interval_sec = 60 WHERE id = 'xianbao-fun' AND interval_sec = 300");
+  } catch {
+    /* ignore */
+  }
+  let polling = false;
+  const poll = async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      const src = get<{ enabled: number }>("SELECT enabled FROM sources WHERE id = 'xianbao-fun'");
+      if (!src || src.enabled !== 1) return;
+      const freshRaws = await fetchXianbaoRealtimeDelta();
+      if (!freshRaws.length) return;
+      const res = ingestItems("xianbao-fun", freshRaws);
+      if (res.inserted > 0) {
+        log(`[xianbao-2s] 发现 ${res.inserted} 条新线报，已实时入库并送 AI 审核`);
+      }
+    } finally {
+      polling = false;
+    }
+  };
+  void poll();
+  xianbaoTimer = setInterval(() => void poll(), 2000);
+  xianbaoTimer.unref?.();
+  log("[cron] xianbao-fun 2s realtime poller started (push.json 2s ETag + v1/feed 10s)");
+}
 
 export function stopIntervalScheduler(): void {
   if (intervalTimer) clearInterval(intervalTimer);
   intervalTimer = null;
+  if (xianbaoTimer) clearInterval(xianbaoTimer);
+  xianbaoTimer = null;
 }
 let timer: NodeJS.Timeout | null = null;
 let lastKey = "";

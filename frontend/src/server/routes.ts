@@ -94,6 +94,14 @@ import {
   type FeedbackAction,
 } from "./enrich/ai-learning.ts";
 import {
+  clearAffiliateCache,
+  convertItemAffiliate,
+  convertTextAffiliate,
+  publicAffiliateSettings,
+  saveAffiliateSettings,
+  type AffiliateSettingsPatch,
+} from "./affiliate.ts";
+import {
   backfillPriceHistoryFromItems,
   deletePriceObservation,
   getItemPriceComparison,
@@ -129,6 +137,7 @@ import {
   isCategory,
   isContentKind,
 } from "../shared/taxonomy.ts";
+import { isDealChannel, isDealPlatform } from "../shared/deal-facets.ts";
 
 /**
  * 校验数据源上的分类/形态兜底提示。
@@ -164,6 +173,8 @@ export type ItemRow = {
   kind?: string | null;
   ai_quality?: number | null;
   deal_tier?: string | null;
+  deal_platform?: string | null;
+  deal_channel?: string | null;
   product_key?: string | null;
   unit_price?: number | null;
   price_unit?: string | null;
@@ -189,7 +200,7 @@ export type ItemRow = {
 };
 
 // List payloads never select full snapshots. The drawer fetches content on demand.
-const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, deal_tier, product_key, unit_price, price_unit, price_platform, price_signal, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, deal_tier, deal_platform, deal_channel, product_key, unit_price, price_unit, price_platform, price_signal, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
 
 /** 订阅命中的关键词（都转小写比较），用于前端高亮与筛选。 */
 function matchKeywords(row: ItemRow, keywords: string[]): string[] {
@@ -568,12 +579,13 @@ function buildItemsQuery(
       params.push(qMin);
     }
   }
-  // 三级羊毛价值分级过滤（urgent=紧急神车/BUG价 | high=高价值大毛 | daily=日常羊毛，支持逗号多选如 urgent,high）
+  // 三级羊毛价值分级过滤（urgent=紧急神车/BUG价 | high=高价值大毛（自动包含 urgent 紧急神车） | daily=日常羊毛，支持逗号多选）
   if (q.tier) {
-    const tiers = q.tier
+    const rawTiers = q.tier
       .split(",")
       .map((x) => x.trim().toLowerCase())
       .filter((x) => x === "urgent" || x === "high" || x === "daily");
+    const tiers = rawTiers.includes("high") && !rawTiers.includes("urgent") ? ["urgent", ...rawTiers] : rawTiers;
     if (tiers.length) {
       if (tiers.includes("daily")) {
         where.push(`(deal_tier IN (${tiers.map(() => "?").join(",")}) OR (deal_tier IS NULL AND ai_keep = 1))`);
@@ -592,6 +604,28 @@ function buildItemsQuery(
     if (signals.length) {
       where.push(`price_signal IN (${signals.map(() => "?").join(",")})`);
       params.push(...signals);
+    }
+  }
+  // 实物福利双维度分类：平台（jd/taobao/pdd/waimai/other，支持逗号多选）与渠道（haodan/weibo/coolapk/zhuanke/xiaodigu/douban/other）
+  if (q.dealPlatform) {
+    const platforms = q.dealPlatform
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter((x) => isDealPlatform(x));
+    if (platforms.length) {
+      const clauses = platforms.map(() => "(',' || COALESCE(deal_platform, 'other') || ',') LIKE ?");
+      where.push(`(${clauses.join(" OR ")})`);
+      for (const p of platforms) params.push(`%,${p},%`);
+    }
+  }
+  if (q.dealChannel) {
+    const channels = q.dealChannel
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter((x) => isDealChannel(x));
+    if (channels.length) {
+      where.push(`COALESCE(deal_channel, 'other') IN (${channels.map(() => "?").join(",")})`);
+      params.push(...channels);
     }
   }
   if (q.search) {
@@ -1596,7 +1630,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/ai/offline/stats", (c) => {
-    const stats = offlineAiStats();
+    const q = c.req.query();
+    const stats = offlineAiStats({
+      mode: q.mode,
+      dealPlatform: q.dealPlatform,
+      dealChannel: q.dealChannel,
+    });
     if (!identityOf(c).isAdmin) {
       return c.json({
         total: stats.total,
@@ -1607,9 +1646,13 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         lowPriceCount: stats.lowPriceCount,
         rejected: stats.rejected,
         pending: stats.pending,
+        latestId: stats.latestId,
+        pollIntervalSec: stats.pollIntervalSec,
         highValue: stats.highValue,
         freeCount: stats.freeCount,
         aiReady: stats.aiReady,
+        byPlatform: stats.byPlatform,
+        byChannel: stats.byChannel,
       });
     }
     return c.json(stats);
@@ -2455,6 +2498,46 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/rss", publicFeed);
 
   registerRebangRoutes(app);
+
+  /* ---- 折淘客多平台返利转链配置与自动转链接口 ---- */
+  app.get("/api/affiliate", (c) => {
+    return c.json({ settings: publicAffiliateSettings() });
+  });
+
+  app.put("/api/affiliate", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as AffiliateSettingsPatch | null;
+    if (!body || typeof body !== "object") return c.json({ error: "请求体无效" }, 400);
+    const saved = saveAffiliateSettings(body);
+    return c.json({ ok: true, settings: publicAffiliateSettings(saved) });
+  });
+
+  app.post("/api/affiliate/convert", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as {
+      itemId?: number;
+      text?: string;
+      title?: string;
+      bypassCache?: boolean;
+    } | null;
+    if (!body || typeof body !== "object") return c.json({ error: "请求体无效" }, 400);
+    if (typeof body.itemId === "number" && Number.isInteger(body.itemId) && body.itemId > 0) {
+      const res = await convertItemAffiliate(body.itemId, { bypassCache: Boolean(body.bypassCache) });
+      if (!res) return c.json({ error: "条目不存在" }, 404);
+      return c.json(res);
+    }
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (!text) return c.json({ error: "请提供 itemId 或待转链文本 text" }, 400);
+    if (text.length > 20_000) return c.json({ error: "待转链文本过长（最多 20000 字符）" }, 400);
+    const res = await convertTextAffiliate(text, {
+      title: typeof body.title === "string" ? body.title : undefined,
+      bypassCache: Boolean(body.bypassCache),
+    });
+    return c.json(res);
+  });
+
+  app.delete("/api/affiliate/cache", (c) => {
+    const cleared = clearAffiliateCache();
+    return c.json({ ok: true, cleared, settings: publicAffiliateSettings() });
+  });
 
   app.get("/rss/u/:file", (c) => {
     const file = c.req.param("file");

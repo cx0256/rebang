@@ -9,6 +9,9 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Link2,
+  Loader2,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Star,
@@ -20,6 +23,8 @@ import {
 } from "lucide-react";
 import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, expiresLabel, extractBlockCandidates, timeAgo } from "../lib/sources.ts";
 import { DEAL_TIER_META } from "../../../shared/deal-tier.ts";
+import { formatDealChannelLabel, formatDealPlatformLabels } from "../../../shared/deal-facets.ts";
+import type { AffiliateConvertResponse } from "../../../shared/affiliate.ts";
 import type { AiFeedbackAction, DealTier, Item, ItemPriceComparison } from "../types.ts";
 import { ItemClassificationEditor, type ClassificationPatch } from "./ItemClassificationEditor.tsx";
 import { t } from "../lib/i18n.ts";
@@ -239,6 +244,7 @@ export function CompactRow({
   onToggleRelated,
   expanded,
   onCopyCode,
+  onAffiliateCopy,
   showSummary = false,
 }: {
   item: Item;
@@ -248,6 +254,7 @@ export function CompactRow({
   onOpen: (item: Item) => void;
   onQuickBlock: (item: Item) => void;
   onCopyCode: (code: string) => void;
+  onAffiliateCopy?: (item: Item) => void;
   /** 合并组：展开/收起同福利的其他来源 */
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
@@ -258,6 +265,7 @@ export function CompactRow({
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
   const showPrice = item.kind !== "news" && item.kind !== "info";
+  const isUrgentDeal = !aiRejected && (item.deal_tier === "urgent" || item.ai?.tier === "urgent");
   const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || item.score >= 88);
   const name = sourceName(item.source_id);
   const rawCategoryLabel = categoryLabelForKind(item.category, item.kind);
@@ -272,7 +280,11 @@ export function CompactRow({
       className={
         "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 py-3 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-3 sm:pr-5 sm:pl-5 " +
         (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
-        (topPick ? "shadow-[inset_2px_0_0_0_var(--color-deal)] " : "")
+        (isUrgentDeal
+          ? "shadow-[inset_3px_0_0_0_var(--color-alert)] "
+          : topPick
+            ? "shadow-[inset_2px_0_0_0_var(--color-deal)] "
+            : "")
       }
     >
       {/* 未读圆点 + 纯数字评分 */}
@@ -315,6 +327,20 @@ export function CompactRow({
           <span className="flex flex-wrap items-center gap-1 sm:contents">
             <AiQualityBadge item={item} />
             <PriceSignalBadge item={item} />
+            {item.category === "offline" &&
+              formatDealPlatformLabels(item.deal_platform).map((pl) => (
+                <span
+                  key={pl}
+                  className="shrink-0 rounded border border-ink-200 bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-600"
+                >
+                  {pl}
+                </span>
+              ))}
+            {item.category === "offline" && formatDealChannelLabel(item.deal_channel) && (
+              <span className="shrink-0 rounded bg-ink-100 px-1.5 py-0.2 text-[10.5px] text-ink-500">
+                {formatDealChannelLabel(item.deal_channel)}
+              </span>
+            )}
             <KindBadge kind={item.kind} category={item.category} inline />
             {showPrice && <PriceBadge item={item} inline />}
             {showPrice && <ObtainBadge obtain={item.obtain} inline />}
@@ -386,6 +412,16 @@ export function CompactRow({
         </div>
         <div className="row-actions ml-auto flex shrink-0 items-center gap-0.5 sm:ml-1">
           <span className="flex items-center gap-0.5 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          {onAffiliateCopy && (
+            <button
+              type="button"
+              onClick={() => onAffiliateCopy(item)}
+              className="rounded-md p-2 text-ink-400 transition-colors hover:bg-brand-subtle hover:text-accent sm:p-1.5"
+              title={t("一键转链并复制发单文案")}
+            >
+              <Link2 size={14} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onQuickBlock(item)}
@@ -462,6 +498,7 @@ export function ItemCard({
   onOpen,
   onQuickBlock,
   onCopyCode,
+  onAffiliateCopy,
   onToggleRelated,
   expanded,
   relatedItems,
@@ -472,6 +509,7 @@ export function ItemCard({
   onOpen: (item: Item) => void;
   onQuickBlock: (item: Item) => void;
   onCopyCode: (code: string) => void;
+  onAffiliateCopy?: (item: Item) => void;
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
@@ -533,6 +571,20 @@ export function ItemCard({
               </>
             )}
             <AiQualityBadge item={item} />
+            {item.category === "offline" &&
+              formatDealPlatformLabels(item.deal_platform).map((pl) => (
+                <span
+                  key={pl}
+                  className="inline-flex items-center rounded border border-ink-200 bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-ink-600"
+                >
+                  {pl}
+                </span>
+              ))}
+            {item.category === "offline" && formatDealChannelLabel(item.deal_channel) && (
+              <span className="inline-flex items-center rounded bg-ink-100 px-1.5 py-0.5 text-[10.5px] text-ink-500">
+                {formatDealChannelLabel(item.deal_channel)}
+              </span>
+            )}
             <KindBadge kind={item.kind} category={item.category} />
             {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
             {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
@@ -607,6 +659,16 @@ export function ItemCard({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
+            {onAffiliateCopy && (
+              <button
+                type="button"
+                onClick={() => onAffiliateCopy(item)}
+                className="rounded-md p-1.5 text-ink-400 hover:bg-brand-subtle hover:text-accent"
+                title={t("一键转链并复制发单文案")}
+              >
+                <Link2 size={14} />
+              </button>
+            )}
             <a
               href={item.url}
               target="_blank"
@@ -696,6 +758,7 @@ export function ItemDetailDrawer({
   onRetry,
   onClassificationSave,
   onAiFeedback,
+  onOpenAffiliateConfig,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -720,6 +783,7 @@ export function ItemDetailDrawer({
     quality?: number;
     tier?: DealTier;
   }) => Promise<void>;
+  onOpenAffiliateConfig?: () => void;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
@@ -728,6 +792,31 @@ export function ItemDetailDrawer({
   const [fbBusy, setFbBusy] = useState<AiFeedbackAction | null>(null);
   const [priceCmp, setPriceCmp] = useState<ItemPriceComparison | null>(null);
   const [priceBusyId, setPriceBusyId] = useState<number | null>(null);
+  const [affLoading, setAffLoading] = useState(false);
+  const [affError, setAffError] = useState<string | null>(null);
+  const [affResult, setAffResult] = useState<AffiliateConvertResponse | null>(null);
+  const [affCopied, setAffCopied] = useState(false);
+  const runAffiliateConvert = async (bypassCache = false) => {
+    setAffLoading(true);
+    setAffError(null);
+    try {
+      const res = await fetch("/api/affiliate/convert", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ itemId: item.id, bypassCache }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AffiliateConvertResponse & { error?: string };
+      if (!res.ok) {
+        setAffError(data.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      setAffResult(data);
+    } catch (err) {
+      setAffError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAffLoading(false);
+    }
+  };
   const loadPriceHistory = () => {
     fetch(`/api/items/${item.id}/price-history`)
       .then((r) => (r.ok ? r.json() : null))
@@ -738,6 +827,9 @@ export function ItemDetailDrawer({
     setFbReason("");
     setFbBusy(null);
     setPriceCmp(null);
+    setAffResult(null);
+    setAffError(null);
+    setAffCopied(false);
     let alive = true;
     fetch(`/api/items/${item.id}/price-history`)
       .then((r) => (r.ok ? r.json() : null))
@@ -1166,6 +1258,137 @@ export function ItemDetailDrawer({
                   <CodeChip key={code} code={code} onCopy={onCopyCode} />
                 ))}
               </div>
+            </div>
+          )}
+
+          {onOpenAffiliateConfig && !loading && !error && (
+            <div className="space-y-2.5 rounded-lg border border-ink-200 bg-surface-hover p-3 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-ink-900">
+                  <Link2 size={13} className="text-accent" />
+                  <span>{t("返利自动转链 & 发单文案")}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {onOpenAffiliateConfig && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenAffiliateConfig();
+                      }}
+                      className="rounded border border-ink-200 bg-surface px-2 py-0.5 text-[11px] text-ink-600 hover:bg-ink-100"
+                    >
+                      {t("折淘客参数")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={affLoading}
+                    onClick={() => void runAffiliateConvert(Boolean(affResult))}
+                    className="inline-flex items-center gap-1 rounded-md bg-solid px-2.5 py-1 text-[11.5px] font-medium text-on-solid hover:opacity-90 disabled:opacity-50"
+                  >
+                    {affLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                    {affLoading
+                      ? t("自动识别转链中…")
+                      : affResult
+                        ? t("重新转链")
+                        : t("一键转成我的返利链接")}
+                  </button>
+                </div>
+              </div>
+
+              {affError && (
+                <div className="rounded border border-alert-border bg-alert-subtle px-2.5 py-1.5 text-[11.5px] text-alert">
+                  {affError}
+                </div>
+              )}
+
+              {affResult && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
+                    <span>
+                      {t("识别 {total} 条链接/口令 · 成功 {ok} · 跳过 {skip} · 失败 {fail}", {
+                        total: affResult.stats.total,
+                        ok: affResult.stats.converted,
+                        skip: affResult.stats.skipped,
+                        fail: affResult.stats.failed,
+                      })}
+                    </span>
+                    <span className="font-mono">({affResult.elapsedMs}ms)</span>
+                  </div>
+
+                  {affResult.links.length > 0 && (
+                    <div className="space-y-1.5">
+                      {affResult.links.map((l, idx) => (
+                        <div key={idx} className="rounded border border-ink-200/80 bg-surface p-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-brand-subtle px-1.5 py-0.5 font-medium text-accent">
+                              {l.platformLabel}
+                            </span>
+                            <span
+                              className={
+                                "rounded px-1.5 py-0.5 font-medium " +
+                                (l.status === "converted"
+                                  ? "bg-deal-subtle text-deal"
+                                  : l.status === "failed"
+                                    ? "bg-alert-subtle text-alert"
+                                    : "bg-ink-100 text-ink-600")
+                              }
+                            >
+                              {l.status === "converted"
+                                ? l.fromCache
+                                  ? t("已转链(缓存)")
+                                  : t("已转链")
+                                : l.status === "failed"
+                                  ? t("失败")
+                                  : l.status === "skipped_unconfigured"
+                                    ? t("未配置参数")
+                                    : t("保留原链")}
+                            </span>
+                            {l.commission && (
+                              <span className="rounded bg-code-subtle px-1.5 py-0.5 font-mono text-code">
+                                {t("佣金")} {l.commission}
+                              </span>
+                            )}
+                          </div>
+                          {l.convertedUrl && (
+                            <div className="mt-1 break-all font-mono font-medium text-deal">{l.convertedUrl}</div>
+                          )}
+                          {l.convertedTkl && (
+                            <div className="mt-0.5 break-all font-mono font-medium text-accent">{l.convertedTkl}</div>
+                          )}
+                          {l.error && <div className="mt-0.5 text-ink-500">{l.error}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-ink-700">{t("可直接转发的完整文案")}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(affResult.shareCopy);
+                            setAffCopied(true);
+                            window.setTimeout(() => setAffCopied(false), 1600);
+                          } catch {
+                            /* ignore */
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-ink-200 bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-800 hover:bg-ink-100"
+                      >
+                        {affCopied ? <Check size={11} className="text-deal" /> : <Copy size={11} />}
+                        {affCopied ? t("已复制") : t("一键复制发单文案")}
+                      </button>
+                    </div>
+                    <pre className="max-h-[160px] overflow-auto whitespace-pre-wrap break-all rounded border border-ink-200 bg-surface p-2 font-mono text-[11.5px] text-ink-800">
+                      {affResult.shareCopy}
+                    </pre>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

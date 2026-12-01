@@ -9,7 +9,7 @@ import {
   ChevronRight,
   Download,
   EyeOff,
-  Lock,
+  Link2,
   LayoutGrid,
   Loader2,
   Radar,
@@ -67,6 +67,7 @@ import { AuthModal } from "./components/AuthModal.tsx";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { RssModal } from "./components/RssModal.tsx";
 import { KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, channelExcluded, formatInterval, groupOfSource } from "./lib/sources.ts";
+import { DEAL_CHANNELS, DEAL_PLATFORMS, type DealChannel, type DealPlatform } from "../../shared/deal-facets.ts";
 
 // 管理区 / 次要 Tab 的大面板按需加载：首屏只发资源流真正要用的代码
 const DigestPanel = lazy(async () => ({ default: (await import("./components/DigestPanel.tsx")).DigestPanel }));
@@ -75,6 +76,7 @@ const RebangPanel = lazy(async () => ({ default: (await import("./components/Reb
 const RulesPanel = lazy(async () => ({ default: (await import("./components/RulesPanel.tsx")).RulesPanel }));
 const PushPanel = lazy(async () => ({ default: (await import("./components/PushPanel.tsx")).PushPanel }));
 const AiPanel = lazy(async () => ({ default: (await import("./components/AiPanel.tsx")).AiPanel }));
+const AffiliatePanel = lazy(async () => ({ default: (await import("./components/AffiliatePanel.tsx")).AffiliatePanel }));
 const OpsPanel = lazy(async () => ({ default: (await import("./components/OpsPanel.tsx")).OpsPanel }));
 const SiteAdminPanel = lazy(async () => ({ default: (await import("./components/SiteAdminPanel.tsx")).SiteAdminPanel }));
 const UserPushPanel = lazy(async () => ({ default: (await import("./components/UserPushPanel.tsx")).UserPushPanel }));
@@ -214,11 +216,12 @@ const REPO_URL = "https://github.com/ZiChuanLan/freebie-radar";
 // 移动端顶栏图标按钮统一尺寸，5 个并排也不挤
 const ICON_BTN =
   "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-ink-200 bg-surface text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950";
-const ADMIN_TABS = new Set<Tab>(["rules", "push", "ai", "ops", "site"]);
+const ADMIN_TABS = new Set<Tab>(["rules", "push", "ai", "affiliate", "ops", "site"]);
 const ADMIN_ENTRIES = [
   { key: "rules" as const, label: t("订阅与屏蔽"), desc: t("关键词订阅、屏蔽词防火墙"), icon: ShieldBan },
   { key: "push" as const, label: t("推送规则"), desc: t("推送时机、阈值、格式与免打扰"), icon: Zap },
   { key: "ai" as const, label: t("AI 引擎"), desc: t("规则初筛、审核模型、提示词与补审"), icon: Bot },
+  { key: "affiliate" as const, label: t("返利转链"), desc: t("折淘客多平台自动识别与转链发单"), icon: Link2 },
   { key: "ops" as const, label: t("数据源运维"), desc: t("采集开关、间隔、数据清理"), icon: Wrench },
   { key: "site" as const, label: t("站点设置"), desc: t("访问权限、用户、公告与版本"), icon: Globe2 },
 ];
@@ -393,7 +396,13 @@ export function App() {
   const [kindFilter, setKindFilter] = useState(initialFeed.kindFilter);
   const [preset, setPreset] = useState(initialFeed.preset);
   const [offlineAiMode, setOfflineAiMode] = useState<"kept" | "urgent" | "high" | "daily" | "low_price" | "all">("kept");
+  const [offlinePlatform, setOfflinePlatform] = useState<"all" | DealPlatform>("all");
+  const [offlineChannel, setOfflineChannel] = useState<"all" | DealChannel>("all");
   const [lowPriceOnly, setLowPriceOnly] = useState(false);
+  const [offlineLive, setOfflineLive] = useState(true);
+  const [offlineCountdown, setOfflineCountdown] = useState(5);
+  const [offlineChecking, setOfflineChecking] = useState(false);
+  const offlineSigRef = useRef<string>("");
   const [offlineReviewing, setOfflineReviewing] = useState(false);
   const [offlineSwitchingModel, setOfflineSwitchingModel] = useState(false);
   const [offlineModelError, setOfflineModelError] = useState<string | null>(null);
@@ -429,15 +438,25 @@ export function App() {
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const onSlash = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+    const onShortcut = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target as HTMLElement | null)?.isContentEditable) return;
-      e.preventDefault();
-      searchRef.current?.focus();
+      const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean((e.target as HTMLElement | null)?.isContentEditable);
+      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !inEditable) {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      // 隐藏管理入口快捷键（Ctrl+Shift+A / Cmd+Shift+A），避免向普通用户暴露「管理区」入口
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "a" && !inEditable) {
+        e.preventDefault();
+        const url = tabUrl(location.pathname, location.search, "admin");
+        if (url !== location.pathname + location.search + location.hash) history.pushState(history.state, "", url);
+        setWorkspaceScope("site");
+        setTab("admin");
+      }
     };
-    window.addEventListener("keydown", onSlash);
-    return () => window.removeEventListener("keydown", onSlash);
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
   }, []);
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -553,6 +572,10 @@ export function App() {
   }, []);
   const identityScope = `${me?.id ?? "guest"}:${adminReady}`;
   const stats = useApi<Stats>(statsQuery ? `/api/stats?${statsQuery}` : "/api/stats", identityScope);
+  const offlineStatsParams = new URLSearchParams({ mode: offlineAiMode });
+  if (offlinePlatform !== "all") offlineStatsParams.set("dealPlatform", offlinePlatform);
+  if (offlineChannel !== "all") offlineStatsParams.set("dealChannel", offlineChannel);
+  const offlineStatsUrl = `/api/ai/offline/stats?${offlineStatsParams.toString()}`;
   const offlineAi = useApi<{
     total: number;
     kept: number;
@@ -564,24 +587,32 @@ export function App() {
     freeCount: number;
     rejected: number;
     pending: number;
+    latestId?: number;
+    pollIntervalSec?: number;
     aiReady: boolean;
     model?: string;
     activeProfileId?: string;
     profiles?: { id: string; name: string; provider: string; model: string; hasKey: boolean; keyHint: string }[];
-  }>(tab === "feed" && preset === "offline" ? "/api/ai/offline/stats" : null, identityScope);
+    byPlatform?: Record<DealPlatform, number>;
+    byChannel?: Record<DealChannel, number>;
+  }>(tab === "feed" && preset === "offline" ? offlineStatsUrl : null, identityScope);
+  const offlineFacetSuffix =
+    preset === "offline"
+      ? `${offlinePlatform !== "all" ? `&dealPlatform=${offlinePlatform}` : ""}${offlineChannel !== "all" ? `&dealChannel=${offlineChannel}` : ""}`
+      : "";
   const offlineAiSuffix =
     preset === "offline"
-      ? offlineAiMode === "urgent"
-        ? "&aiOnly=1&tier=urgent"
-        : offlineAiMode === "high"
-          ? "&aiOnly=1&tier=high"
-          : offlineAiMode === "daily"
-            ? "&aiOnly=1&tier=daily"
-            : offlineAiMode === "low_price"
-              ? "&aiOnly=1&priceSignal=record_low,great_deal"
-              : offlineAiMode === "kept"
-                ? "&aiOnly=1"
-                : ""
+      ? (offlineAiMode === "urgent"
+          ? "&aiOnly=1&tier=urgent"
+          : offlineAiMode === "high"
+            ? "&aiOnly=1&tier=urgent,high"
+            : offlineAiMode === "daily"
+              ? "&aiOnly=1&tier=daily"
+              : offlineAiMode === "low_price"
+                ? "&aiOnly=1&priceSignal=record_low,great_deal"
+                : offlineAiMode === "kept"
+                  ? "&aiOnly=1"
+                  : "") + offlineFacetSuffix
       : "";
   const lowPriceSuffix = lowPriceOnly && !(preset === "offline" && offlineAiMode === "low_price")
     ? "&priceSignal=record_low,great_deal"
@@ -589,6 +620,64 @@ export function App() {
   const guestIds = guestMode && (preset === "starred" || preset === "hidden")
     ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
   const items = useApi<{ total: number; items: Item[] }>(`/api/items?${query}${offlineAiSuffix}${lowPriceSuffix}${guestIds}`, identityScope);
+
+  // 「实物福利」前端 5 秒倒计时自动刷新（后端保持 2 秒极速入库；前端每 5 秒同步一次，有新线报立刻无感刷新列表）
+  useEffect(() => {
+    if (tab !== "feed" || preset !== "offline" || !offlineLive) {
+      setOfflineCountdown(5);
+      setOfflineChecking(false);
+      return;
+    }
+    let alive = true;
+    let remaining = 5;
+    setOfflineCountdown(5);
+
+    const checkNow = async () => {
+      if (!alive || document.hidden || detail) return;
+      setOfflineChecking(true);
+      try {
+        const res = await fetch(offlineStatsUrl);
+        if (!res.ok || !alive) return;
+        const j = (await res.json()) as {
+          latestId?: number;
+          total?: number;
+          kept?: number;
+          urgentCount?: number;
+          highCount?: number;
+          pending?: number;
+        };
+        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.pending ?? 0}`;
+        if (!offlineSigRef.current) {
+          offlineSigRef.current = sig;
+        } else if (sig !== offlineSigRef.current) {
+          offlineSigRef.current = sig;
+          offlineAi.reload();
+          items.reload();
+        }
+      } catch {
+        /* 瞬时失败静默跳过，下个周期重试 */
+      } finally {
+        if (alive) setOfflineChecking(false);
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      if (!alive || document.hidden || detail) return;
+      remaining -= 1;
+      if (remaining <= 0) {
+        remaining = 5;
+        setOfflineCountdown(5);
+        void checkNow();
+      } else {
+        setOfflineCountdown(remaining);
+      }
+    }, 1000);
+
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [tab, preset, offlineLive, Boolean(detail), offlineStatsUrl]);
 
   const switchOfflineAiModel = useCallback(
     async (profileId: string) => {
@@ -801,6 +890,45 @@ export function App() {
     [items, stats, detail, guestMode, isPublicSite, syncGuest, notify, bootData],
   );
 
+  const copyAffiliate = useCallback(
+    async (item: Item) => {
+      notify(t("正在自动识别平台并转链…"));
+      try {
+        const res = await fetch("/api/affiliate/convert", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ itemId: item.id }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          shareCopy?: string;
+          stats?: { total: number; converted: number; skipped: number; failed: number };
+        };
+        if (!res.ok || !data.shareCopy) {
+          notify(data.error ?? t("转链失败，请先在「返利转链」配置折淘客参数"));
+          return;
+        }
+        await navigator.clipboard.writeText(data.shareCopy).catch(() => undefined);
+        const st = data.stats;
+        if (!st || st.total === 0) {
+          notify(t("未发现电商链接，已复制原条文案"));
+        } else if (st.converted > 0) {
+          notify(
+            t("已转链 {ok}/{total} 条链接并复制发单文案", {
+              ok: st.converted,
+              total: st.total,
+            }),
+          );
+        } else {
+          notify(t("已识别 {total} 条链接（平台未配置或转换失败），已复制原文案", { total: st.total }));
+        }
+      } catch (err) {
+        notify(t("转链请求失败：") + (err instanceof Error ? err.message : String(err)));
+      }
+    },
+    [notify],
+  );
+
   const addRule = useCallback(
     async (pattern: string, mode: "keyword" | "regex", scope: string) => {
       // 公开站：登录用户写自己的规则，访客写本机 localStorage
@@ -924,7 +1052,7 @@ export function App() {
       label: entry.key === "rules" ? effectiveScope === "personal" ? t("我的订阅与屏蔽") : t("全站订阅与屏蔽")
         : entry.key === "push" ? effectiveScope === "personal" ? t("我的推送规则") : t("全站推送规则") : entry.label,
       badge: entry.key === "rules" ? blockRules.data?.rules.length : entry.key === "push" ? push.data?.stats.queued : undefined,
-    })) : [{ key: "admin" as const, label: t("管理区"), icon: Lock }]),
+    })) : []),
   ];
   const navigationGroup = (key: Tab) => key === "me" || ((key === "rules" || key === "push") && effectiveScope === "personal") ? t("个人空间") : t("站点管理");
 
@@ -1212,7 +1340,7 @@ export function App() {
               )}
             </button>
           ))}
-          <div className="mx-1 h-4 w-px shrink-0 self-center bg-ink-200 lg:hidden" />
+          {tabs.length > 4 && <div className="mx-1 h-4 w-px shrink-0 self-center bg-ink-200 lg:hidden" />}
           {tabs.slice(4).map((t, index) => {
             const previous = tabs[index + 3];
             const group = navigationGroup(t.key);
@@ -1525,18 +1653,25 @@ export function App() {
                       <div className="ml-0.5 flex flex-wrap items-center gap-1">
                         {(
                           [
-                            { key: "kept", label: `全部严选${offlineAi.data ? ` (${offlineAi.data.kept})` : ""}` },
-                            { key: "urgent", label: `🚨 紧急神车${offlineAi.data ? ` (${offlineAi.data.urgentCount ?? 0})` : ""}` },
-                            { key: "high", label: `🔥 高价值${offlineAi.data ? ` (${offlineAi.data.highCount ?? 0})` : ""}` },
-                            { key: "daily", label: `💙 日常羊毛${offlineAi.data ? ` (${offlineAi.data.dailyCount ?? 0})` : ""}` },
-                            { key: "low_price", label: `📉 破史低/低于均价${offlineAi.data ? ` (${offlineAi.data.lowPriceCount ?? 0})` : ""}` },
-                            { key: "all", label: `含待审${offlineAi.data ? ` (${offlineAi.data.kept + offlineAi.data.pending})` : ""}` },
+                            { key: "kept", label: `全部严选${offlineAi.data ? ` (${offlineAi.data.kept})` : ""}`, title: "全部通过 AI 审核保留的实物福利" },
+                            { key: "urgent", label: `🚨 紧急神车${offlineAi.data ? ` (${offlineAi.data.urgentCount ?? 0})` : ""}`, title: "仅看 P0 紧急神车 / BUG 价（同时也已纳入「高价值」列表）" },
+                            {
+                              key: "high",
+                              label: `🔥 高价值${offlineAi.data ? ` (${offlineAi.data.highCount ?? 0})` : ""}`,
+                              title: offlineAi.data
+                                ? `含 🚨 紧急神车 (${offlineAi.data.urgentCount ?? 0}) + 高价值大毛，适合作为日常审核主列表`
+                                : "包含紧急神车与高价值大毛",
+                            },
+                            { key: "daily", label: `💙 日常羊毛${offlineAi.data ? ` (${offlineAi.data.dailyCount ?? 0})` : ""}`, title: "常规满减、日常凑单和小额优惠" },
+                            { key: "low_price", label: `📉 破史低/低于均价${offlineAi.data ? ` (${offlineAi.data.lowPriceCount ?? 0})` : ""}`, title: "低于历史最低价或低于近90天均价 15%+" },
+                            { key: "all", label: `含待审${offlineAi.data ? ` (${offlineAi.data.kept + offlineAi.data.pending})` : ""}`, title: "包含尚未完成 AI 审核的新入库条目" },
                           ] as const
                         ).map((opt) => (
                           <button
                             key={opt.key}
                             type="button"
                             aria-pressed={offlineAiMode === opt.key}
+                            title={opt.title}
                             onClick={() => setOfflineAiMode(opt.key)}
                             className={
                               "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
@@ -1551,6 +1686,20 @@ export function App() {
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
+                      <button
+                        type="button"
+                        onClick={() => setOfflineLive((v) => !v)}
+                        title={offlineLive ? t("前端每 5 秒自动检测刷新（后端 2 秒实时采集），点击暂停") : t("已暂停页面自动刷新，点击恢复 5 秒倒计时刷新")}
+                        className={
+                          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors " +
+                          (offlineLive
+                            ? "border-deal-border bg-deal-subtle text-deal"
+                            : "border-ink-200 bg-surface text-ink-500 hover:text-ink-800")
+                        }
+                      >
+                        <span className={"h-1.5 w-1.5 rounded-full " + (offlineLive ? "bg-deal animate-pulse" : "bg-ink-400")} />
+                        {offlineLive ? (offlineChecking ? "刷新中…" : `实时监控 ${offlineCountdown}s`) : "已暂停刷新"}
+                      </button>
                       {offlineAi.data && (
                         <span>
                           已拦截低质 <strong className="font-mono text-ink-800">{offlineAi.data.rejected}</strong> 条
@@ -1578,6 +1727,108 @@ export function App() {
                               : "重新 AI 筛选"}
                         </button>
                       )}
+                    </div>
+                  </div>
+                  {/* 双维度分类切换：平台（京东/淘宝/拼多多等） + 渠道（好单/微博/酷安等） */}
+                  <div className="mt-2 space-y-1.5 border-t border-brand-border/25 pt-2">
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("按平台筛选")}>
+                      <span className="w-9 shrink-0 text-[11px] font-semibold text-ink-500">{t("平台")}</span>
+                      <button
+                        type="button"
+                        aria-pressed={offlinePlatform === "all"}
+                        onClick={() => setOfflinePlatform("all")}
+                        className={
+                          "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
+                          (offlinePlatform === "all"
+                            ? "border-brand-border bg-accent-solid text-on-solid"
+                            : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
+                        }
+                      >
+                        {t("全部")}
+                      </button>
+                      {DEAL_PLATFORMS.map((pl) => {
+                        const count = offlineAi.data?.byPlatform?.[pl.key];
+                        const active = offlinePlatform === pl.key;
+                        return (
+                          <button
+                            key={pl.key}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setOfflinePlatform((cur) => (cur === pl.key ? "all" : pl.key))}
+                            className={
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
+                              (active
+                                ? "border-brand-border bg-accent-solid text-on-solid"
+                                : count === 0
+                                  ? "border-ink-200/70 bg-surface/60 text-ink-400 hover:bg-surface-hover hover:text-ink-700"
+                                  : "border-ink-200 bg-surface text-ink-700 hover:bg-surface-hover hover:text-ink-950")
+                            }
+                          >
+                            <span>{pl.label}</span>
+                            {typeof count === "number" && (
+                              <span className={"font-mono text-[10.5px] tabular-nums " + (active ? "opacity-85" : "text-ink-400")}>
+                                {count}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {(offlinePlatform !== "all" || offlineChannel !== "all") && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOfflinePlatform("all");
+                            setOfflineChannel("all");
+                          }}
+                          className="ml-auto inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-surface"
+                        >
+                          <X size={11} />
+                          {t("重置平台/渠道")}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("按渠道筛选")}>
+                      <span className="w-9 shrink-0 text-[11px] font-semibold text-ink-500">{t("渠道")}</span>
+                      <button
+                        type="button"
+                        aria-pressed={offlineChannel === "all"}
+                        onClick={() => setOfflineChannel("all")}
+                        className={
+                          "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
+                          (offlineChannel === "all"
+                            ? "border-brand-border bg-accent-solid text-on-solid"
+                            : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
+                        }
+                      >
+                        {t("全部")}
+                      </button>
+                      {DEAL_CHANNELS.map((ch) => {
+                        const count = offlineAi.data?.byChannel?.[ch.key];
+                        const active = offlineChannel === ch.key;
+                        return (
+                          <button
+                            key={ch.key}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setOfflineChannel((cur) => (cur === ch.key ? "all" : ch.key))}
+                            className={
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
+                              (active
+                                ? "border-brand-border bg-accent-solid text-on-solid"
+                                : count === 0
+                                  ? "border-ink-200/70 bg-surface/60 text-ink-400 hover:bg-surface-hover hover:text-ink-700"
+                                  : "border-ink-200 bg-surface text-ink-700 hover:bg-surface-hover hover:text-ink-950")
+                            }
+                          >
+                            <span>{ch.label}</span>
+                            {typeof count === "number" && (
+                              <span className={"font-mono text-[10.5px] tabular-nums " + (active ? "opacity-85" : "text-ink-400")}>
+                                {count}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                   {offlineModelError && (
@@ -1907,6 +2158,7 @@ export function App() {
                         onOpen={setDetail}
                         onQuickBlock={setQuickBlock}
                         onCopyCode={copyCode}
+                        onAffiliateCopy={adminReady ? copyAffiliate : undefined}
                         expanded={relatedOpen === item.id}
                         onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
                       />
@@ -1957,6 +2209,7 @@ export function App() {
                       onOpen={setDetail}
                       onQuickBlock={setQuickBlock}
                       onCopyCode={copyCode}
+                      onAffiliateCopy={adminReady ? copyAffiliate : undefined}
                       expanded={relatedOpen === item.id}
                       relatedItems={relatedOpen === item.id ? relatedMap[item.id] : undefined}
                       onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
@@ -2193,6 +2446,8 @@ export function App() {
             />
           )}
 
+          {adminReady && tab === "affiliate" && <AffiliatePanel onNotify={notify} />}
+
           {tab === "me" && !me && bootData && <div className="space-y-3 py-10">
             <h2 className="text-[17px] font-semibold text-ink-950">{t("登录后查看账号与通知")}</h2>
             <p className="text-[13px] text-ink-500">{t("未登录时，收藏和屏蔽保存在当前浏览器中。")}</p>
@@ -2361,6 +2616,7 @@ export function App() {
           } : undefined}
           onQuickBlock={setQuickBlock}
           onCopyCode={copyCode}
+          onOpenAffiliateConfig={adminReady ? () => handleTab("affiliate") : undefined}
         />
       )}
 
