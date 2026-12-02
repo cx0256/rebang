@@ -10,6 +10,7 @@ import { OBTAIN_LABEL } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { sendTelegram } from "./telegram.ts";
 import { resolvePushAffiliateNote } from "./affiliate.ts";
+import { getAdminTierPolicy, resolveTiersForItems } from "./tier-engine.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
 import { isDealTier, type DealTier } from "../shared/deal-tier.ts";
@@ -844,6 +845,30 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
     if (isBlocked({ ...it, sourceId }, rules)) return false;
     return passesPushFilters({ ...it, sourceId }, s);
   });
+  // 全局默认推送严格遵循全站默认层（P3 管理员策略 > P4 大数据共识 > P5 AI 初始判定），绝不混入单用户 P1/P2
+  if (candidates.length) {
+    const adminPolicy = getAdminTierPolicy();
+    const resolvedDefaults = resolveTiersForItems(
+      candidates.map((it) => ({
+        id: it.id,
+        title: it.title,
+        summary: it.summary ?? null,
+        category: it.category ?? null,
+        kind: it.kind ?? null,
+        ai_keep: it.aiKeep === null || it.aiKeep === undefined ? null : it.aiKeep ? 1 : 0,
+        deal_tier: it.dealTier ?? null,
+      })),
+      null,
+    );
+    for (const it of candidates) {
+      const defTier = resolvedDefaults.get(it.id)?.defaultTier ?? it.dealTier ?? null;
+      it.dealTier = defTier;
+      // 若管理员全局默认推送类别排除了某个档位（如关闭 high 默认直推），仅保留 urgent 或允许档位直推
+      if (defTier && !adminPolicy.defaultPushTiers.includes(defTier) && defTier === "high") {
+        it.dealTier = "daily";
+      }
+    }
+  }
   const deduper = s.dedupeByTitle ? new TitleDeduper(candidates, recentPushedSeeds(true)) : null;
 
   const instant: { it: FreshItem; reason: string; subHits: string[]; route: PushRoute | null }[] = [];

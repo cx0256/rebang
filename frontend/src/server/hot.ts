@@ -231,11 +231,11 @@ export function buildHotReport(windowHours = 24, rawScope?: string): HotReport {
       .map(([key, v]) => ({ key, n: v.n, prev: v.prev, delta: v.n - v.prev }))
       .sort((a, b) => b.n - a.n || b.delta - a.delta);
 
-  // 「这个窗口最值得抢」：严格只取 freebie / deal，排除新闻/资讯/开源/水帖与纯二手/纯商业推广，并按同事件去重
+  // 「这个窗口最值得抢」：严格只取 freebie / deal，排除新闻/资讯/开源/水帖与纯二手/纯商业推广/实物快消，并按同事件去重
   const dealCandidates = rawCurrent.filter((r) => {
     const k = r.kind ?? "freebie";
     if (k !== "freebie" && k !== "deal") return false;
-    if (r.category === "trade" || r.category === "carpool" || r.category === "pan" || r.category === "course") return false;
+    if (r.category === "trade" || r.category === "carpool" || r.category === "pan" || r.category === "course" || r.category === "offline") return false;
     if (r.obtain === "promo") return false;
     return true;
   });
@@ -261,8 +261,9 @@ export function buildHotReport(windowHours = 24, rawScope?: string): HotReport {
       dupCount: count,
     }));
 
-  // 「热点新闻与行业资讯」：重要新闻、经济股票、科技前沿与开源项目（同样跨源去重）
+  // 「热点新闻与行业资讯」：重要新闻、经济股票、科技前沿与开源项目（同样跨源去重，排除实物福利）
   const newsCandidates = rawCurrent.filter((r) => {
+    if (r.category === "offline" || r.category === "pan" || r.category === "course") return false;
     const k = r.kind ?? "freebie";
     if (scope === "news") return k === "news";
     if (scope === "info") return k === "info" || k === "opensource";

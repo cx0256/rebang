@@ -102,6 +102,26 @@ import {
   type AffiliateSettingsPatch,
 } from "./affiliate.ts";
 import {
+  clearAdminItemTier,
+  clearUserItemTier,
+  deleteUserTierPreference,
+  getAdminTierPolicy,
+  getCrowdConsensusOverview,
+  hasActiveTierOverrides,
+  listUserTierPreferences,
+  recomputeAllCrowdConsensus,
+  resolveSingleItemTier,
+  resolveTierActorId,
+  resolveTiersForItems,
+  saveAdminTierPolicy,
+  setAdminItemTier,
+  setUserItemTier,
+  toggleUserTierPreference,
+  upsertUserTierPreference,
+} from "./tier-engine.ts";
+import { isDealTier, type DealTier } from "../shared/deal-tier.ts";
+import { isTierPrefMatchType, type AdminTierPolicy, type TierPrefMatchType } from "../shared/tier-engine.ts";
+import {
   backfillPriceHistoryFromItems,
   deletePriceObservation,
   getItemPriceComparison,
@@ -171,7 +191,9 @@ export type ItemRow = {
   category: string | null;
   image_url?: string | null;
   kind?: string | null;
+  ai_keep?: number | null;
   ai_quality?: number | null;
+  ai_reviewed_at?: string | null;
   deal_tier?: string | null;
   deal_platform?: string | null;
   deal_channel?: string | null;
@@ -200,7 +222,7 @@ export type ItemRow = {
 };
 
 // List payloads never select full snapshots. The drawer fetches content on demand.
-const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, deal_tier, deal_platform, deal_channel, product_key, unit_price, price_unit, price_platform, price_signal, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_keep, ai_quality, ai_reviewed_at, deal_tier, deal_platform, deal_channel, product_key, unit_price, price_unit, price_platform, price_signal, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
 
 /** 订阅命中的关键词（都转小写比较），用于前端高亮与筛选。 */
 function matchKeywords(row: ItemRow, keywords: string[]): string[] {
@@ -461,30 +483,45 @@ function buildItemsQuery(
   const where: string[] = [];
   const params: SqlValue[] = [];
 
+  const rejectedOnly = q.rejectedOnly === "1" || q.preset === "rejected";
   const status = q.status ?? "active";
-  // 待复核/已关闭这类状态只对管理员开放：公开站访客与普通用户永远只看 active
-  const adminStatusView = Boolean(scope.adminView) && status !== "active";
-  if (scope.publicMode && !adminStatusView) {
-    where.push("status = 'active'");
-    // 公开站：ignored 等价于「我关掉了这条」，active 等价于「我没关」
-    if (scope.userId !== null) {
-      if (status === "ignored") {
-        where.push(
-          "EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
-        );
-        params.push(scope.userId);
-      } else if (status === "active") {
-        where.push(
-          "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
-        );
-        params.push(scope.userId);
+  // 待复核/已关闭/已拦截这类状态只对管理员开放：公开站访客与普通用户永远只看 active 且非已拦截
+  if (rejectedOnly) {
+    if (!scope.adminView) {
+      where.push("1 = 0");
+    } else {
+      where.push("status IN ('active', 'ignored')");
+      where.push("ai_keep = 0");
+      if (q.rejectSource === "human") {
+        where.push("json_extract(ai, '$.humanAction') = 'override_reject'");
+      } else if (q.rejectSource === "ai") {
+        where.push("(json_extract(ai, '$.humanAction') IS NULL OR json_extract(ai, '$.humanAction') != 'override_reject')");
       }
-      // status=all：不做个人过滤
     }
-    // 未登录访客：隐藏/收藏状态在浏览器 localStorage 里，服务端不参与过滤
-  } else if (status !== "all") {
-    where.push("status = ?");
-    params.push(status);
+  } else {
+    const adminStatusView = Boolean(scope.adminView) && status !== "active";
+    if (scope.publicMode && !adminStatusView) {
+      where.push("status = 'active'");
+      // 公开站：ignored 等价于「我关掉了这条」，active 等价于「我没关」
+      if (scope.userId !== null) {
+        if (status === "ignored") {
+          where.push(
+            "EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
+          );
+          params.push(scope.userId);
+        } else if (status === "active") {
+          where.push(
+            "NOT EXISTS (SELECT 1 FROM user_item_states uis WHERE uis.user_id = ? AND uis.item_id = items.id AND uis.hidden = 1)",
+          );
+          params.push(scope.userId);
+        }
+        // status=all：不做个人过滤
+      }
+      // 未登录访客：隐藏/收藏状态在浏览器 localStorage 里，服务端不参与过滤
+    } else if (status !== "all") {
+      where.push("status = ?");
+      params.push(status);
+    }
   }
   if (q.source) {
     where.push("source_id = ?");
@@ -504,7 +541,7 @@ function buildItemsQuery(
   // 这两个分类聚合的是第三方网盘分享链接，公开展示等于向公众提供侵权作品指引。
   // 只在公开站生效：自部署（SITE_MODE=selfhost）没有游客概念，全部分类可见。
   // 这样「一键切换」只需改 SITE_MODE，不用再单独设 GUEST_HIDDEN_CATEGORIES。
-  if (scope.publicMode && scope.userId === null && config.guestHiddenCategories.length) {
+  if (scope.publicMode && !scope.adminView && scope.userId === null && config.guestHiddenCategories.length) {
     const hidden = config.guestHiddenCategories;
     where.push(`COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`);
     params.push(...hidden);
@@ -556,13 +593,13 @@ function buildItemsQuery(
     }
   }
   if (q.hasCodes === "1") where.push("codes != '[]' AND codes != ''");
-  if (q.aiOnly === "1") {
+  if (!rejectedOnly && q.aiOnly === "1") {
     // 未启用 AI 审核时自动退化为隐藏已拒绝条目，避免默认「真福利」频道在本地无 AI Key 时首屏为空
     if (shouldReview()) where.push("ai_keep = 1");
     else where.push("ai_keep IS NOT 0");
   }
   // 用 IS NOT 而不是 (IS NULL OR != 0)：OR 会让索引失效，5671 行要 27 秒
-  if (q.hideRejected === "1") where.push("ai_keep IS NOT 0");
+  if (!rejectedOnly && q.hideRejected === "1") where.push("ai_keep IS NOT 0");
   // 综合评分下限：走 idx_items_status_score，和 sort=score 同一个索引方向
   if (q.minScore) {
     const n = Math.min(Math.max(Number(q.minScore), 0), 100);
@@ -662,7 +699,7 @@ function buildItemsQuery(
   // 「未过期」拆成两个独立条件，避免 (A OR B) 这种写法让索引整体失效：
   //  1) 保鲜期：源没给截止时间时按发布时间算，否则 28 天前的老帖会被当成现役福利
   //  2) 截止时间：源给了就按它判断
-  if (q.unexpired === "1") {
+  if (!rejectedOnly && q.unexpired === "1") {
     if (q.maxAgeDays !== "all") {
       const maxAgeDays = Math.min(Math.max(Number(q.maxAgeDays ?? 14), 1), 365);
       where.push("COALESCE(published_at, first_seen_at) >= ?");
@@ -778,7 +815,7 @@ const PUBLIC_GET_EXACT = new Set([
   "/api/prices/products",
 ]);
 
-const PUBLIC_GET_PREFIX = ["/api/items/", "/api/digests/"];
+const PUBLIC_GET_PREFIX = ["/api/items/", "/api/digests/", "/api/rebang/"];
 
 let warnedNoAdminToken = false;
 let warnedAdminLocked = false;
@@ -806,6 +843,20 @@ export function registerApi(app: Hono) {
       if (!identity.user) return c.json({ error: "需要登录", needLogin: true }, 401);
       if (identity.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
       return next();
+    }
+
+    // 个人调级与偏好接口：公开站登录用户写本人层；自建站仅管理员（或无 ADMIN_TOKEN 时的本机用户）可写
+    if (path.startsWith("/api/tier/")) {
+      if (identity.siteMode === "public") {
+        if (identity.user) {
+          if (identity.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+          return next();
+        }
+        if (identity.isAdmin) return next();
+        return c.json({ error: "登录后可保存个人调级与偏好", needLogin: true }, 401);
+      }
+      if (identity.isAdmin || !config.adminToken) return next();
+      return c.json({ error: "需要管理密码", needAuth: true }, 401);
     }
 
     if (method === "GET" && (PUBLIC_GET_EXACT.has(path) || PUBLIC_GET_PREFIX.some((p) => path.startsWith(p)))) {
@@ -844,6 +895,10 @@ export function registerApi(app: Hono) {
     const limit = Math.min(Math.max(Math.floor(Number(q.limit ?? 40)), 1), 200);
     const offset = Math.max(Math.floor(Number(q.offset ?? 0)), 0);
     const id = identityOf(c);
+    const rejectedOnly = q.rejectedOnly === "1" || q.preset === "rejected";
+    if (rejectedOnly && !id.isAdmin) {
+      return c.json({ error: "仅管理员可查看已拦截内容", needAuth: true }, 403);
+    }
     const includeBlocked = q.includeBlocked === "1" && (id.isAdmin || Boolean(id.user));
     const rules = id.siteMode === "public" && id.user
       ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
@@ -860,12 +915,35 @@ export function registerApi(app: Hono) {
       return c.json({ total: rows.length, limit, offset, items: rows.map((r) => ({ ...shape(r, [], null), dupCount: 1 })) });
     }
 
-    const { where, params, subKeywords } = buildItemsQuery(q, rules, includeBlocked, scope);
+    const actorUserId = resolveTierActorId(id);
+    const requestedTiers = q.tier
+      ? (() => {
+          const raw = q.tier
+            .split(",")
+            .map((x) => x.trim().toLowerCase())
+            .filter((x): x is DealTier => isDealTier(x));
+          return raw.includes("high") && !raw.includes("urgent") ? (["urgent", ...raw] as DealTier[]) : raw;
+        })()
+      : [];
+    const dynamicTierFilter = requestedTiers.length > 0 && hasActiveTierOverrides(actorUserId);
+
+    // 非管理员访问「实物福利」频道时强制仅看 AI 已审保留条目，不暴露待审队列
+    const effectiveQ =
+      q.preset === "offline" && !id.isAdmin && !rejectedOnly
+        ? { ...q, aiOnly: "1" }
+        : q;
+
+    const { where, params, subKeywords } = buildItemsQuery(
+      dynamicTierFilter ? { ...effectiveQ, tier: undefined } : effectiveQ,
+      rules,
+      includeBlocked,
+      scope,
+    );
     // 同一福利常被十几个源同时报道（Epic 喜加一尤甚），列表默认按 title_key 收敛：
     // 每组只保留最早入库的那条，前端按 dup_count 显示「N 个来源」并可展开。
-    // 指定了单源或「我的收藏」时不做跨源合并，避免主记录落在别处导致本源条目被隐藏。
-    const merge = q.merge === "1" || (q.merge !== "0" && !q.source && q.starred !== "1");
-    if (merge) {
+    // 指定了单源、「我的收藏」或管理员查看「已拦截」时不做跨源合并，避免代表记录落在别处。
+    const merge = !rejectedOnly && (q.merge === "1" || (q.merge !== "0" && !q.source && q.starred !== "1"));
+    if (merge && !dynamicTierFilter) {
       // 代表条目只算一次：旧写法是逐行相关子查询（每行都要重跑一遍全表过滤 + 排序），5000 行时单次请求要 2-13 秒。
       // 现在改成一次窗口函数：按 title_key + 48 小时时间桶分组，每组取 score 最高的一条当代表。
       const groupKey = "CASE WHEN category = 'game' THEN 'game' ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END";
@@ -885,7 +963,73 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
       params.push(...params.slice());
     }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const order = SORTS[q.sort ?? "newest"] ?? SORTS.newest;
+    const order =
+      rejectedOnly && (!q.sort || q.sort === "newest")
+        ? "COALESCE(ai_reviewed_at, published_at, first_seen_at) DESC, id DESC"
+        : (SORTS[q.sort ?? "newest"] ?? SORTS.newest);
+
+    const attachTiers = <T extends ItemRow>(
+      list: Array<{ row: T; dupCount: number }>,
+    ) => {
+      const tierMap = resolveTiersForItems(
+        list.map((x) => x.row),
+        actorUserId,
+      );
+      return applyUserStates(
+        list.map(({ row: r, dupCount }) => {
+          const hit = includeBlocked ? matchBlockRules(r, rules) : null;
+          const tierResolution = tierMap.get(r.id) ?? null;
+          const shaped = shape(r, subKeywords, hit ? hit.pattern : null);
+          return {
+            ...shaped,
+            deal_tier: tierResolution ? tierResolution.effectiveTier : shaped.deal_tier,
+            tierResolution,
+            dupCount,
+          };
+        }),
+        scope.userId,
+      );
+    };
+
+    if (dynamicTierFilter) {
+      const scanCap = q.category === "offline" || q.preset === "offline" ? 8000 : 2500;
+      const allCandidates = all<ItemRow>(
+        `SELECT ${LIST_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ?`,
+        ...params,
+        scanCap,
+      );
+      const tierMap = resolveTiersForItems(allCandidates, actorUserId);
+      const tierSet = new Set<string>(requestedTiers);
+      const matched = allCandidates.filter((r) => {
+        const eff = tierMap.get(r.id)?.effectiveTier ?? null;
+        if (eff && tierSet.has(eff)) return true;
+        if (tierSet.has("daily") && eff === null && r.ai_keep === 1) return true;
+        return false;
+      });
+      if (!merge) {
+        const pageRows = matched.slice(offset, offset + limit).map((row) => ({ row, dupCount: 1 }));
+        return c.json({ total: matched.length, limit, offset, items: attachTiers(pageRows) });
+      }
+      const clusterOf = createClusterScope();
+      const seenClusters = new Set<string>();
+      const representatives: Array<{ row: ItemRow; dupCount: number }> = [];
+      for (const r of matched) {
+        const idx = clusterOf(r.kind, r.category);
+        const root = idx.rootOf(r.id);
+        const key = `${r.kind ?? ""}::${r.category ?? ""}::${root}`;
+        if (seenClusters.has(key)) continue;
+        seenClusters.add(key);
+        representatives.push({ row: r, dupCount: idx.sizeOf(root) });
+      }
+      const page = representatives.slice(offset, offset + limit);
+      return c.json({
+        total: representatives.length,
+        limit,
+        offset,
+        items: attachTiers(page),
+      });
+    }
+
     const rawTotal = get<{ n: number }>(`SELECT COUNT(*) AS n FROM items ${clause}`, ...params)?.n ?? 0;
 
     if (!merge) {
@@ -899,13 +1043,7 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
         total: rawTotal,
         limit,
         offset,
-        items: applyUserStates(
-          rows.map((r) => {
-            const hit = includeBlocked ? matchBlockRules(r, rules) : null;
-            return { ...shape(r, subKeywords, hit ? hit.pattern : null), dupCount: 1 };
-          }),
-          scope.userId,
-        ),
+        items: attachTiers(rows.map((row) => ({ row, dupCount: 1 }))),
       });
     }
 
@@ -938,16 +1076,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       total,
       limit,
       offset,
-      items: applyUserStates(
-        page.map(({ row: r, dupCount }) => {
-          const hit = includeBlocked ? matchBlockRules(r, rules) : null;
-          return {
-            ...shape(r, subKeywords, hit ? hit.pattern : null),
-            dupCount,
-          };
-        }),
-        scope.userId,
-      ),
+      items: attachTiers(page),
     });
   });
 
@@ -990,11 +1119,18 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const q = c.req.query();
     const format = q.format === "json" ? "json" : "md";
     const viewer = identityOf(c);
+    const rejectedOnly = q.rejectedOnly === "1" || q.preset === "rejected";
+    if (rejectedOnly && !viewer.isAdmin) {
+      return c.json({ error: "仅管理员可导出已拦截内容", needAuth: true }, 403);
+    }
     const rules = viewer.siteMode === "public" && viewer.user
       ? loadUserBlockRules(viewer.user.id, getUserPushConfig(viewer.user.id).useGlobalBlocks) : loadActiveBlockRules();
     const { where, params, subKeywords } = buildItemsQuery(q, rules, false, { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public", adminView: viewer.isAdmin });
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const order = SORTS[q.sort ?? "newest"] ?? SORTS.newest;
+    const order =
+      rejectedOnly && (!q.sort || q.sort === "newest")
+        ? "COALESCE(ai_reviewed_at, published_at, first_seen_at) DESC, id DESC"
+        : (SORTS[q.sort ?? "newest"] ?? SORTS.newest);
     const rows = all<ItemRow>(`SELECT * FROM items ${clause} ORDER BY ${order} LIMIT 300`, ...params);
 
     if (format === "json") {
@@ -1017,12 +1153,18 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", Number(c.req.param("id")));
     if (!row) return c.json({ error: "not found" }, 404);
     const id = identityOf(c);
-    if (id.siteMode === "public" && !id.isAdmin && row.status !== "active") return c.json({ error: "not found" }, 404);
+    if (id.siteMode === "public" && !id.isAdmin && (row.status !== "active" || row.ai_keep === 0)) return c.json({ error: "not found" }, 404);
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
+    const actorUserId = resolveTierActorId(id);
+    const tierResolution = resolveSingleItemTier(row.id, actorUserId);
     const subKeywords =
       id.siteMode === "public" ? pubUser !== null ? loadUserSubscriptions(pubUser) : []
         : all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
-    return c.json({ ...applyUserStates([shape(row, subKeywords)], pubUser)[0],
+    const shaped = applyUserStates([shape(row, subKeywords)], pubUser)[0];
+    return c.json({
+      ...shaped,
+      deal_tier: tierResolution ? tierResolution.effectiveTier : shaped?.deal_tier,
+      tierResolution,
       ...(id.isAdmin ? { manualClassification: getManualClassification(row.id) } : {}),
     });
   });
@@ -1414,7 +1556,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
-    const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
+    if ((q.rejectedOnly === "1" || q.preset === "rejected") && !viewer.isAdmin) {
+      return c.json({ error: "仅管理员可查看已拦截统计", needAuth: true }, 403);
+    }
+    const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public", adminView: viewer.isAdmin };
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     const totals = get<{
       total: number;
@@ -1433,7 +1578,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
               SUM(CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN 1 ELSE 0 END) AS expired,
               SUM(CASE WHEN status='active' AND codes != '[]' AND codes != '' THEN 1 ELSE 0 END) AS withCodes,
               SUM(CASE WHEN ai_keep = 1 THEN 1 ELSE 0 END) AS aiKept,
-              SUM(CASE WHEN ai_keep = 0 THEN 1 ELSE 0 END) AS aiRejected,
+              SUM(CASE WHEN ai_keep = 0 AND status IN ('active', 'ignored') THEN 1 ELSE 0 END) AS aiRejected,
               SUM(CASE WHEN ai_keep = 1 AND COALESCE(obtain,'free') = 'free' AND COALESCE(published_at, first_seen_at) >= ? THEN 1 ELSE 0 END) AS cleanFree,
               SUM(CASE WHEN status='active' AND read_at IS NULL THEN 1 ELSE 0 END) AS unread
        FROM items`,
@@ -1442,7 +1587,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     );
 
     const hasChannelFilter = Boolean(
-      q.preset || q.kind || q.obtain || q.aiOnly || q.hideRejected || q.unexpired || q.freeOnly || q.maxPrice ||
+      q.preset || q.kind || q.obtain || q.aiOnly || q.hideRejected || q.rejectedOnly || q.rejectSource || q.unexpired || q.freeOnly || q.maxPrice ||
       q.source || q.search || q.since || q.lang || q.hasCodes || q.expiring || q.starred ||
       q.unread || q.subscribed || q.minScore || q.status,
     );
@@ -1631,21 +1776,25 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/ai/offline/stats", (c) => {
     const q = c.req.query();
+    const viewer = identityOf(c);
+    const safeMode = !viewer.isAdmin && (q.mode === "rejected" || q.mode === "all") ? "kept" : q.mode;
     const stats = offlineAiStats({
-      mode: q.mode,
+      mode: safeMode,
       dealPlatform: q.dealPlatform,
       dealChannel: q.dealChannel,
+      lowPriceOnly: q.lowPriceOnly === "1",
+      userId: resolveTierActorId(viewer),
     });
-    if (!identityOf(c).isAdmin) {
+    if (!viewer.isAdmin) {
       return c.json({
-        total: stats.total,
+        total: stats.kept,
         kept: stats.kept,
         urgentCount: stats.urgentCount,
         highCount: stats.highCount,
         dailyCount: stats.dailyCount,
         lowPriceCount: stats.lowPriceCount,
-        rejected: stats.rejected,
-        pending: stats.pending,
+        rejected: 0,
+        pending: 0,
         latestId: stats.latestId,
         pollIntervalSec: stats.pollIntervalSec,
         highValue: stats.highValue,
@@ -2537,6 +2686,129 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.delete("/api/affiliate/cache", (c) => {
     const cleared = clearAffiliateCache();
     return c.json({ ok: true, cleared, settings: publicAffiliateSettings() });
+  });
+
+  /* ---- 5 级分层调级引擎（P1 用户单条 > P2 用户偏好 > P3 管理员全站默认 > P4 大数据共识 > P5 AI 初始） ---- */
+
+  // P1: 用户单条手动调级（仅影响当前用户，永久高于管理员与大数据默认，并匿名汇入大数据共识池）
+  app.put("/api/tier/items/:id", async (c) => {
+    const itemId = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(itemId) || itemId < 1) return c.json({ error: "条目 ID 无效" }, 400);
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ error: "请先登录后保存个人调级", needLogin: true }, 401);
+    const body = (await c.req.json().catch(() => null)) as { tier?: unknown; note?: unknown } | null;
+    if (!body || !isDealTier(body.tier)) return c.json({ error: "tier 必须是 urgent / high / daily" }, 400);
+    const res = setUserItemTier(actorUserId, itemId, body.tier, typeof body.note === "string" ? body.note : undefined);
+    if (!res.ok) return c.json(res, 400);
+    return c.json(res);
+  });
+
+  app.delete("/api/tier/items/:id", (c) => {
+    const itemId = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(itemId) || itemId < 1) return c.json({ error: "条目 ID 无效" }, 400);
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ error: "请先登录", needLogin: true }, 401);
+    return c.json(clearUserItemTier(actorUserId, itemId));
+  });
+
+  // P2: 用户个人调级偏好规则 CRUD
+  app.get("/api/tier/preferences", (c) => {
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ preferences: [] });
+    return c.json({ preferences: listUserTierPreferences(actorUserId) });
+  });
+
+  app.post("/api/tier/preferences", async (c) => {
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ error: "请先登录后保存个人偏好", needLogin: true }, 401);
+    const body = (await c.req.json().catch(() => null)) as {
+      matchType?: unknown;
+      matchValue?: unknown;
+      targetTier?: unknown;
+      priority?: unknown;
+      enabled?: unknown;
+    } | null;
+    if (!body || !isTierPrefMatchType(body.matchType) || !isDealTier(body.targetTier) || typeof body.matchValue !== "string") {
+      return c.json({ error: "请填写有效的匹配维度、匹配内容与目标档位" }, 400);
+    }
+    const res = upsertUserTierPreference(actorUserId, {
+      matchType: body.matchType,
+      matchValue: body.matchValue,
+      targetTier: body.targetTier,
+      priority: typeof body.priority === "number" ? body.priority : undefined,
+      enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+    });
+    if (!res.ok) return c.json(res, 400);
+    return c.json({ ...res, preferences: listUserTierPreferences(actorUserId) });
+  });
+
+  app.patch("/api/tier/preferences/:id", async (c) => {
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ error: "请先登录", needLogin: true }, 401);
+    const prefId = Number(c.req.param("id"));
+    const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null;
+    if (!Number.isSafeInteger(prefId) || prefId < 1 || typeof body?.enabled !== "boolean") {
+      return c.json({ error: "参数无效" }, 400);
+    }
+    toggleUserTierPreference(actorUserId, prefId, body.enabled);
+    return c.json({ ok: true, preferences: listUserTierPreferences(actorUserId) });
+  });
+
+  app.delete("/api/tier/preferences/:id", (c) => {
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ error: "请先登录", needLogin: true }, 401);
+    const prefId = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(prefId) || prefId < 1) return c.json({ error: "规则 ID 无效" }, 400);
+    deleteUserTierPreference(actorUserId, prefId);
+    return c.json({ ok: true, preferences: listUserTierPreferences(actorUserId) });
+  });
+
+  // P3 & P4: 管理员全局默认策略与大数据共识汇总（仅管理员，绝不覆盖用户 P1/P2）
+  app.get("/api/admin/tier/policy", (c) => {
+    return c.json({
+      policy: getAdminTierPolicy(),
+      overview: getCrowdConsensusOverview(20),
+    });
+  });
+
+  app.put("/api/admin/tier/policy", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as Partial<AdminTierPolicy> | null;
+    if (!body || typeof body !== "object") return c.json({ error: "请求体无效" }, 400);
+    const policy = saveAdminTierPolicy(body);
+    return c.json({ ok: true, policy, overview: getCrowdConsensusOverview(20) });
+  });
+
+  app.put("/api/admin/tier/items/:id", async (c) => {
+    const itemId = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(itemId) || itemId < 1) return c.json({ error: "条目 ID 无效" }, 400);
+    const body = (await c.req.json().catch(() => null)) as { tier?: unknown; note?: unknown } | null;
+    if (!body || !isDealTier(body.tier)) return c.json({ error: "tier 必须是 urgent / high / daily" }, 400);
+    const actorUserId = resolveTierActorId(identityOf(c));
+    const res = setAdminItemTier(
+      itemId,
+      body.tier,
+      typeof body.note === "string" ? body.note : undefined,
+      actorUserId,
+    );
+    if (!res.ok) return c.json(res, 400);
+    return c.json(res);
+  });
+
+  app.delete("/api/admin/tier/items/:id", (c) => {
+    const itemId = Number(c.req.param("id"));
+    if (!Number.isSafeInteger(itemId) || itemId < 1) return c.json({ error: "条目 ID 无效" }, 400);
+    const actorUserId = resolveTierActorId(identityOf(c));
+    return c.json(clearAdminItemTier(itemId, actorUserId));
+  });
+
+  app.post("/api/admin/tier/recompute", (c) => {
+    const summary = recomputeAllCrowdConsensus();
+    return c.json({
+      ok: true,
+      summary,
+      policy: getAdminTierPolicy(),
+      overview: getCrowdConsensusOverview(20),
+    });
   });
 
   app.get("/rss/u/:file", (c) => {

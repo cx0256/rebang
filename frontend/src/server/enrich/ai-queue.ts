@@ -23,6 +23,7 @@ import {
   type DealChannel,
   type DealPlatform,
 } from "../../shared/deal-facets.ts";
+import { hasActiveTierOverrides, resolveTiersForItems } from "../tier-engine.ts";
 import { recordItemPriceObservation } from "./price-history.ts";
 
 const VALID_OBTAIN = new Set(["free", "conditional", "lottery", "trial", "promo", "paid"]);
@@ -580,42 +581,206 @@ export type OfflineStatsFilter = {
   mode?: string;
   dealPlatform?: string;
   dealChannel?: string;
+  lowPriceOnly?: boolean;
+  userId?: number | null;
 };
 
 function modeClause(mode?: string): string {
   switch (mode) {
     case "urgent":
-      return "AND ai_keep = 1 AND deal_tier = 'urgent'";
+      return "AND status = 'active' AND ai_keep = 1 AND deal_tier = 'urgent'";
     case "high":
-      return "AND ai_keep = 1 AND deal_tier IN ('urgent', 'high')";
+      return "AND status = 'active' AND ai_keep = 1 AND deal_tier IN ('urgent', 'high')";
     case "daily":
-      return "AND ai_keep = 1 AND (deal_tier = 'daily' OR deal_tier IS NULL)";
+      return "AND status = 'active' AND ai_keep = 1 AND (deal_tier = 'daily' OR deal_tier IS NULL)";
     case "low_price":
-      return "AND ai_keep = 1 AND price_signal IN ('record_low', 'great_deal')";
+      return "AND status = 'active' AND ai_keep = 1 AND price_signal IN ('record_low', 'great_deal')";
+    case "rejected":
+      return "AND status IN ('active', 'ignored') AND ai_keep = 0";
     case "all":
-      return "AND ai_keep IS NOT 0";
+      return "AND status = 'active' AND ai_keep IS NOT 0";
     case "kept":
     default:
-      return "AND ai_keep = 1";
+      return "AND status = 'active' AND ai_keep = 1";
   }
 }
 
-/** 统计「实物福利（offline）」模块的 AI 智能筛选、三级价值与「平台/渠道」交叉分布。 */
+/** 统计「实物福利（offline）」模块的 AI 智能筛选、5 级生效档位与「平台/渠道」交叉分布（支持逗号多选）。 */
 export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats {
   const s = getAiSettings();
-  const activePlatform = isDealPlatform(filter.dealPlatform) ? filter.dealPlatform : null;
-  const activeChannel = isDealChannel(filter.dealChannel) ? filter.dealChannel : null;
+  const activePlatforms: DealPlatform[] = String(filter.dealPlatform ?? "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter((x): x is DealPlatform => isDealPlatform(x));
+  const activeChannels: DealChannel[] = String(filter.dealChannel ?? "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter((x): x is DealChannel => isDealChannel(x));
+  const activeChannelSet = new Set<DealChannel>(activeChannels);
+  const lowPriceOnly = Boolean(filter.lowPriceOnly);
+  const userId = filter.userId ?? null;
 
-  const baseWhere: string[] = ["status = 'active'", "category = 'offline'"];
+  // 若存在 P1/P2/P3/P4 分层调级覆盖，基于有效档位做精确内存统计（<8ms，确保胶囊数字与列表 100% 一致）
+  if (hasActiveTierOverrides(userId)) {
+    const rows = all<{
+      id: number;
+      status: string;
+      title: string;
+      summary: string | null;
+      category: string | null;
+      kind: string | null;
+      ai_keep: number | null;
+      ai_quality: number | null;
+      obtain: string | null;
+      deal_tier: string | null;
+      deal_platform: string | null;
+      deal_channel: string | null;
+      product_key: string | null;
+      price_signal: string | null;
+    }>(
+      `SELECT id, status, title, SUBSTR(summary, 1, 240) AS summary, category, kind, ai_keep, ai_quality,
+              obtain, deal_tier, deal_platform, deal_channel, product_key, price_signal
+         FROM items
+        WHERE category = 'offline' AND (status = 'active' OR (status = 'ignored' AND ai_keep = 0))`,
+    );
+    const tierMap = resolveTiersForItems(rows, userId);
+
+    const hasAnyPlatform = (raw: string | null, targets: DealPlatform[]): boolean => {
+      if (!targets.length) return true;
+      const parts = String(raw || "other")
+        .split(",")
+        .map((x) => x.trim());
+      return targets.some((t) => parts.includes(t));
+    };
+
+    const matchesMode = (
+      r: (typeof rows)[number],
+      effTier: string | null,
+      mode?: string,
+    ): boolean => {
+      const isLow = r.price_signal === "record_low" || r.price_signal === "great_deal";
+      if (lowPriceOnly && mode !== "rejected" && !isLow) return false;
+      switch (mode) {
+        case "urgent":
+          return r.status === "active" && r.ai_keep === 1 && effTier === "urgent";
+        case "high":
+          return r.status === "active" && r.ai_keep === 1 && (effTier === "urgent" || effTier === "high");
+        case "daily":
+          return r.status === "active" && r.ai_keep === 1 && (effTier === "daily" || effTier === null);
+        case "low_price":
+          return r.status === "active" && r.ai_keep === 1 && isLow;
+        case "rejected":
+          return (r.status === "active" || r.status === "ignored") && r.ai_keep === 0;
+        case "all":
+          return r.status === "active" && r.ai_keep !== 0;
+        case "kept":
+        default:
+          return r.status === "active" && r.ai_keep === 1;
+      }
+    };
+
+    let total = 0;
+    let kept = 0;
+    let urgentCount = 0;
+    let highCount = 0;
+    let dailyCount = 0;
+    let lowPriceCount = 0;
+    let highValue = 0;
+    let freeCount = 0;
+    let rejected = 0;
+    let pending = 0;
+    let latestId = 0;
+    const byPlatform: Record<DealPlatform, number> = { jd: 0, taobao: 0, pdd: 0, waimai: 0, other: 0 };
+    const byChannel: Record<DealChannel, number> = {
+      haodan: 0,
+      weibo: 0,
+      coolapk: 0,
+      zhuanke: 0,
+      xiaodigu: 0,
+      douban: 0,
+      other: 0,
+    };
+
+    for (const r of rows) {
+      const effTier = tierMap.get(r.id)?.effectiveTier ?? r.deal_tier ?? null;
+      const platOk = hasAnyPlatform(r.deal_platform, activePlatforms);
+      const chanKey: DealChannel = isDealChannel(r.deal_channel) ? r.deal_channel : "other";
+      const chanOk = activeChannelSet.size === 0 || activeChannelSet.has(chanKey);
+      const isLow = r.price_signal === "record_low" || r.price_signal === "great_deal";
+
+      if (platOk && chanOk) {
+        total += 1;
+        if (r.id > latestId) latestId = r.id;
+        if (r.status === "active" && r.ai_keep === 1) {
+          if (isLow) lowPriceCount += 1;
+          if (!lowPriceOnly || isLow) {
+            kept += 1;
+            if (effTier === "urgent") urgentCount += 1;
+            if (effTier === "urgent" || effTier === "high") highCount += 1;
+            if (effTier === "daily" || effTier === null) dailyCount += 1;
+            if (effTier === "urgent" || effTier === "high" || Number(r.ai_quality ?? 0) >= 4) highValue += 1;
+            if (r.obtain === "free" || r.obtain === "conditional") freeCount += 1;
+          }
+        } else if (r.ai_keep === 0) {
+          rejected += 1;
+        } else if (r.status === "active") {
+          pending += 1;
+        }
+      }
+
+      if (matchesMode(r, effTier, filter.mode)) {
+        if (chanOk) {
+          const parts = String(r.deal_platform || "other")
+            .split(",")
+            .map((x) => x.trim());
+          let matchedAny = false;
+          for (const part of parts) {
+            if (isDealPlatform(part)) {
+              byPlatform[part] += 1;
+              matchedAny = true;
+            }
+          }
+          if (!matchedAny) byPlatform.other += 1;
+        }
+        if (platOk) {
+          byChannel[chanKey] += 1;
+        }
+      }
+    }
+
+    return {
+      total,
+      kept,
+      urgentCount,
+      highCount,
+      dailyCount,
+      lowPriceCount,
+      highValue,
+      freeCount,
+      rejected,
+      pending,
+      latestId,
+      pollIntervalSec: 2,
+      aiReady: Boolean(s.enabled && s.baseUrl && s.model),
+      model: s.model || "",
+      activeProfileId: s.activeProfileId,
+      profiles: toPublicProfiles(s.profiles),
+      byPlatform,
+      byChannel,
+    };
+  }
+
+  const baseWhere: string[] = ["category = 'offline'", "(status = 'active' OR (status = 'ignored' AND ai_keep = 0))"];
   const baseParams: string[] = [];
-  if (activePlatform) {
-    baseWhere.push("(',' || COALESCE(deal_platform, 'other') || ',') LIKE ?");
-    baseParams.push(`%,${activePlatform},%`);
+  if (activePlatforms.length) {
+    baseWhere.push(`(${activePlatforms.map(() => "(',' || COALESCE(deal_platform, 'other') || ',') LIKE ?").join(" OR ")})`);
+    for (const p of activePlatforms) baseParams.push(`%,${p},%`);
   }
-  if (activeChannel) {
-    baseWhere.push("COALESCE(deal_channel, 'other') = ?");
-    baseParams.push(activeChannel);
+  if (activeChannels.length) {
+    baseWhere.push(`COALESCE(deal_channel, 'other') IN (${activeChannels.map(() => "?").join(",")})`);
+    baseParams.push(...activeChannels);
   }
+  const lpCond = lowPriceOnly ? "AND price_signal IN ('record_low','great_deal')" : "";
 
   const row = get<{
     total: number;
@@ -631,15 +796,15 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     latest_id: number | null;
   }>(
     `SELECT COUNT(*) AS total,
-            SUM(CASE WHEN ai_keep = 1 THEN 1 ELSE 0 END) AS kept,
-            SUM(CASE WHEN ai_keep = 1 AND deal_tier = 'urgent' THEN 1 ELSE 0 END) AS urgent_count,
-            SUM(CASE WHEN ai_keep = 1 AND deal_tier IN ('urgent', 'high') THEN 1 ELSE 0 END) AS high_count,
-            SUM(CASE WHEN ai_keep = 1 AND (deal_tier = 'daily' OR deal_tier IS NULL) THEN 1 ELSE 0 END) AS daily_count,
-            SUM(CASE WHEN ai_keep = 1 AND price_signal IN ('record_low','great_deal') THEN 1 ELSE 0 END) AS low_price_count,
-            SUM(CASE WHEN ai_keep = 1 AND (deal_tier IN ('urgent','high') OR COALESCE(ai_quality, 0) >= 4) THEN 1 ELSE 0 END) AS high_value,
-            SUM(CASE WHEN ai_keep = 1 AND obtain IN ('free','conditional') THEN 1 ELSE 0 END) AS free_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 ${lpCond} THEN 1 ELSE 0 END) AS kept,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND deal_tier = 'urgent' ${lpCond} THEN 1 ELSE 0 END) AS urgent_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND deal_tier IN ('urgent', 'high') ${lpCond} THEN 1 ELSE 0 END) AS high_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND (deal_tier = 'daily' OR deal_tier IS NULL) ${lpCond} THEN 1 ELSE 0 END) AS daily_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND price_signal IN ('record_low','great_deal') THEN 1 ELSE 0 END) AS low_price_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND (deal_tier IN ('urgent','high') OR COALESCE(ai_quality, 0) >= 4) ${lpCond} THEN 1 ELSE 0 END) AS high_value,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND obtain IN ('free','conditional') ${lpCond} THEN 1 ELSE 0 END) AS free_count,
             SUM(CASE WHEN ai_keep = 0 THEN 1 ELSE 0 END) AS rejected,
-            SUM(CASE WHEN ai_keep IS NULL THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN status = 'active' AND ai_keep IS NULL THEN 1 ELSE 0 END) AS pending,
             MAX(id) AS latest_id
        FROM items
       WHERE ${baseWhere.join(" AND ")}`,
@@ -647,16 +812,17 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
   );
 
   // 交叉分面统计：
-  // - 平台分布：按当前「档位 + 渠道」统计（不按当前平台自限，方便一键切换）
-  // - 渠道分布：按当前「档位 + 平台」统计（不按当前渠道自限，方便一键切换）
+  // - 平台分布：按当前「档位 + 渠道 (+ 破史低)」统计（不按当前平台自限，方便多选）
+  // - 渠道分布：按当前「档位 + 平台 (+ 破史低)」统计（不按当前渠道自限，方便多选）
   const mc = modeClause(filter.mode);
+  const facetLp = lowPriceOnly && filter.mode !== "rejected" ? "AND price_signal IN ('record_low','great_deal')" : "";
   const platRows = all<{ p: string; n: number }>(
     `SELECT COALESCE(deal_platform, 'other') AS p, COUNT(*) AS n
        FROM items
-      WHERE status = 'active' AND category = 'offline' ${mc}
-        ${activeChannel ? "AND COALESCE(deal_channel, 'other') = ?" : ""}
+      WHERE category = 'offline' ${mc} ${facetLp}
+        ${activeChannels.length ? `AND COALESCE(deal_channel, 'other') IN (${activeChannels.map(() => "?").join(",")})` : ""}
       GROUP BY p`,
-    ...(activeChannel ? [activeChannel] : []),
+    ...activeChannels,
   );
   const byPlatform: Record<DealPlatform, number> = { jd: 0, taobao: 0, pdd: 0, waimai: 0, other: 0 };
   for (const r of platRows) {
@@ -677,10 +843,10 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
   const chanRows = all<{ c: string; n: number }>(
     `SELECT COALESCE(deal_channel, 'other') AS c, COUNT(*) AS n
        FROM items
-      WHERE status = 'active' AND category = 'offline' ${mc}
-        ${activePlatform ? "AND (',' || COALESCE(deal_platform, 'other') || ',') LIKE ?" : ""}
+      WHERE category = 'offline' ${mc} ${facetLp}
+        ${activePlatforms.length ? `AND (${activePlatforms.map(() => "(',' || COALESCE(deal_platform, 'other') || ',') LIKE ?").join(" OR ")})` : ""}
       GROUP BY c`,
-    ...(activePlatform ? [`%,${activePlatform},%`] : []),
+    ...activePlatforms.map((p) => `%,${p},%`),
   );
   const byChannel: Record<DealChannel, number> = {
     haodan: 0,

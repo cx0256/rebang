@@ -236,9 +236,11 @@ declare global {
 export function RebangPanel({
   search,
   onNotify,
+  canManage = false,
 }: {
   search: string;
   onNotify: (msg: string) => void;
+  canManage?: boolean;
 }) {
   const [category, setCategory] = useState<RebangCategory>(() => loadLocalTabOrder()[0] ?? "all");
   const userPickedCategoryRef = useRef(false);
@@ -442,6 +444,7 @@ export function RebangPanel({
       };
       saveLocalTabViews(nextMap);
       setUserConfig((prev) => ({ ...prev, tabViewModes: nextMap }));
+      if (!canManage) return;
       try {
         const res = await fetch("/api/rebang/config", {
           method: "PUT",
@@ -458,7 +461,7 @@ export function RebangPanel({
         // 已保存在本地 localStorage，静默忽略网络错误
       }
     },
-    [userConfig.tabViewModes],
+    [userConfig.tabViewModes, canManage],
   );
 
   const fetchCatalog = useCallback(async () => {
@@ -489,20 +492,27 @@ export function RebangPanel({
           subBoards: data.config.subBoards ?? [],
           tabOrder: normalizedOrder,
         });
-        if (!hydratedFirstTabRef.current && !userPickedCategoryRef.current && normalizedOrder[0]) {
+        const preferredTab =
+          !canManage &&
+          normalizedOrder[0] === "mine" &&
+          (data.config.favoritePlatforms ?? []).length === 0
+            ? "all"
+            : normalizedOrder[0];
+        if (!hydratedFirstTabRef.current && !userPickedCategoryRef.current && preferredTab) {
           hydratedFirstTabRef.current = true;
-          setCategory(normalizedOrder[0]);
-        } else if (!normalizedOrder.includes(category) && normalizedOrder[0]) {
-          setCategory(normalizedOrder[0]);
+          setCategory(preferredTab);
+        } else if (!normalizedOrder.includes(category) && preferredTab) {
+          setCategory(preferredTab);
         }
       }
     } catch {
       // ignore
     }
-  }, [category]);
+  }, [category, canManage]);
 
   const persistTabOrder = useCallback(
     async (nextOrder: RebangTabKey[], notifyText?: string) => {
+      if (!canManage) return;
       const clean = normalizeTabOrder(nextOrder, userConfig.customTabs);
       saveLocalTabOrder(clean);
       setUserConfig((prev) => ({ ...prev, tabOrder: clean }));
@@ -523,11 +533,12 @@ export function RebangPanel({
         onNotify("Tab 顺序已保存到本地");
       }
     },
-    [userConfig.customTabs, onNotify],
+    [userConfig.customTabs, onNotify, canManage],
   );
 
   const moveTab = useCallback(
     (key: RebangTabKey, delta: -1 | 1) => {
+      if (!canManage) return;
       const idx = userConfig.tabOrder.indexOf(key);
       const target = idx + delta;
       if (idx < 0 || target < 0 || target >= userConfig.tabOrder.length) return;
@@ -536,12 +547,12 @@ export function RebangPanel({
       next.splice(target, 0, item!);
       void persistTabOrder(next, "已保存 Tab 排序");
     },
-    [userConfig.tabOrder, persistTabOrder],
+    [userConfig.tabOrder, persistTabOrder, canManage],
   );
 
   const handleTabDrop = useCallback(
     (targetKey: RebangTabKey) => {
-      if (!draggingTab || draggingTab === targetKey) {
+      if (!canManage || !draggingTab || draggingTab === targetKey) {
         setDraggingTab(null);
         setDragOverTab(null);
         return;
@@ -557,7 +568,7 @@ export function RebangPanel({
       setDraggingTab(null);
       setDragOverTab(null);
     },
-    [draggingTab, userConfig.tabOrder, persistTabOrder],
+    [canManage, draggingTab, userConfig.tabOrder, persistTabOrder],
   );
 
   const fetchBoards = useCallback(async (targetCategory: RebangCategory, force = false) => {
@@ -566,8 +577,8 @@ export function RebangPanel({
     try {
       const qs = new URLSearchParams();
       if (targetCategory !== "all") qs.set("category", targetCategory);
-      if (force) qs.set("refresh", "1");
-      const res = await fetch(`/api/rebang/all?${qs.toString()}`);
+      if (force && canManage) qs.set("refresh", "1");
+      const res = await fetch(`/api/rebang/all?${qs.toString()}`, { credentials: "same-origin" });
       if (!res.ok) throw new Error(`请求失败 (HTTP ${res.status})`);
       const data = (await res.json()) as { boards: RebangBoard[] };
       setBoards(data.boards ?? []);
@@ -577,13 +588,14 @@ export function RebangPanel({
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, [onNotify, canManage]);
 
   const refreshSinglePlatform = useCallback(
     async (platformId: string) => {
       setRefreshingIds((prev) => ({ ...prev, [platformId]: true }));
       try {
-        const res = await fetch(`/api/rebang/${encodeURIComponent(platformId)}?refresh=1`);
+        const qs = canManage ? "?refresh=1" : "";
+        const res = await fetch(`/api/rebang/${encodeURIComponent(platformId)}${qs}`, { credentials: "same-origin" });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const updated = (await res.json()) as RebangBoard;
         setBoards((prev) => {
@@ -597,7 +609,7 @@ export function RebangPanel({
         setRefreshingIds((prev) => ({ ...prev, [platformId]: false }));
       }
     },
-    [onNotify],
+    [onNotify, canManage],
   );
 
   // 点选某个未在当前批次加载的平台（如默认关闭的扩展平台）时按需拉取
@@ -614,6 +626,7 @@ export function RebangPanel({
 
   const updateFavorites = useCallback(
     async (nextFavorites: string[]) => {
+      if (!canManage) return;
       setUserConfig((prev) => ({ ...prev, favoritePlatforms: nextFavorites }));
       try {
         const res = await fetch("/api/rebang/config", {
@@ -633,11 +646,12 @@ export function RebangPanel({
         onNotify("保存收藏平台失败");
       }
     },
-    [category, fetchBoards, onNotify],
+    [category, fetchBoards, onNotify, canManage],
   );
 
   const updateAllOrder = useCallback(
     async (nextOrder: string[]) => {
+      if (!canManage) return;
       setUserConfig((prev) => ({ ...prev, allPlatformOrder: nextOrder }));
       try {
         const res = await fetch("/api/rebang/config", {
@@ -658,7 +672,7 @@ export function RebangPanel({
         onNotify("保存平台顺序失败");
       }
     },
-    [category, fetchBoards, onNotify],
+    [category, fetchBoards, onNotify, canManage],
   );
 
   const createCustomTab = useCallback(
@@ -792,6 +806,7 @@ export function RebangPanel({
   );
 
   const openManager = (sec: "platforms" | "custom", tabId?: string, expandNga = false) => {
+    if (!canManage) return;
     setManagerSection(sec);
     setManagerTabId(tabId ?? category);
     setManagerExpandNga(expandNga);
@@ -884,7 +899,7 @@ export function RebangPanel({
 
   const handleBoardDrop = useCallback(
     async (targetBoardId: string) => {
-      if (!draggingBoardId || draggingBoardId === targetBoardId) {
+      if (!canManage || !draggingBoardId || draggingBoardId === targetBoardId) {
         setDraggingBoardId(null);
         setDragOverBoardId(null);
         return;
@@ -915,7 +930,7 @@ export function RebangPanel({
         onNotify(`已保存「${currentCustomTab.name}」平台排序`);
       }
     },
-    [draggingBoardId, boards, category, currentCustomTab, updateFavorites, updateAllOrder, updateCustomTab, onNotify],
+    [canManage, draggingBoardId, boards, category, currentCustomTab, updateFavorites, updateAllOrder, updateCustomTab, onNotify],
   );
 
   // 紧凑列表流的平铺条目
@@ -1163,18 +1178,20 @@ export function RebangPanel({
               <button
                 key={key}
                 type="button"
-                draggable
+                draggable={canManage}
                 aria-pressed={category === key}
                 onClick={() => {
                   userPickedCategoryRef.current = true;
                   setCategory(key);
                 }}
                 onDragStart={(e) => {
+                  if (!canManage) return;
                   setDraggingTab(key);
                   e.dataTransfer.effectAllowed = "move";
                   e.dataTransfer.setData("text/plain", key);
                 }}
                 onDragOver={(e) => {
+                  if (!canManage) return;
                   e.preventDefault();
                   e.dataTransfer.dropEffect = "move";
                   if (dragOverTab !== key) setDragOverTab(key);
@@ -1183,6 +1200,7 @@ export function RebangPanel({
                   if (dragOverTab === key) setDragOverTab(null);
                 }}
                 onDrop={(e) => {
+                  if (!canManage) return;
                   e.preventDefault();
                   handleTabDrop(key);
                 }}
@@ -1190,7 +1208,7 @@ export function RebangPanel({
                   setDraggingTab(null);
                   setDragOverTab(null);
                 }}
-                title="点击切换，按住可拖拽调整顺序"
+                title={canManage ? "点击切换，按住可拖拽调整顺序" : undefined}
                 className={
                   "group/tab inline-flex items-center gap-1 whitespace-nowrap transition-all " +
                   (isDragging ? "opacity-45 " : "") +
@@ -1209,7 +1227,8 @@ export function RebangPanel({
           })}
         </div>
 
-        {/* 手动调整 Tab 顺序与增删改弹出面板 */}
+        {/* 手动调整 Tab 顺序与增删改弹出面板（仅管理员可见） */}
+        {canManage && (
         <div ref={tabOrderRef} className="relative flex shrink-0 items-stretch">
           <button
             type="button"
@@ -1396,6 +1415,7 @@ export function RebangPanel({
             </div>
           )}
         </div>
+        )}
 
         <button
           type="button"
@@ -1560,7 +1580,7 @@ export function RebangPanel({
             </button>
           )}
 
-          {(selectedPlatform === "nga" || selectedPlatform.startsWith("nga:")) && (
+          {canManage && (selectedPlatform === "nga" || selectedPlatform.startsWith("nga:")) && (
             <button
               type="button"
               onClick={() => openManager("platforms", category, true)}
@@ -1571,24 +1591,26 @@ export function RebangPanel({
             </button>
           )}
 
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => openManager("platforms", category)}
-              className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
-            >
-              <SlidersHorizontal size={12} />
-              {currentCustomTab ? `编辑「${currentCustomTab.name}」` : "管理标签与平台"}
-            </button>
-            <button
-              type="button"
-              onClick={() => openManager("custom", category)}
-              className="inline-flex items-center gap-1 rounded-md bg-solid px-2.5 py-1 text-[12px] font-medium text-on-solid transition-colors hover:bg-solid-hover"
-            >
-              <Plus size={12} />
-              添加 API 源
-            </button>
-          </div>
+          {canManage && (
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => openManager("platforms", category)}
+                className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
+              >
+                <SlidersHorizontal size={12} />
+                {currentCustomTab ? `编辑「${currentCustomTab.name}」` : "管理标签与平台"}
+              </button>
+              <button
+                type="button"
+                onClick={() => openManager("custom", category)}
+                className="inline-flex items-center gap-1 rounded-md bg-solid px-2.5 py-1 text-[12px] font-medium text-on-solid transition-colors hover:bg-solid-hover"
+              >
+                <Plus size={12} />
+                添加 API 源
+              </button>
+            </div>
+          )}
         </div>
 
         {/* 平台胶囊快捷切换行 */}
@@ -1647,54 +1669,79 @@ export function RebangPanel({
           <div className="mx-auto mb-3 inline-flex h-10 w-10 items-center justify-center rounded-full bg-brand-subtle text-accent">
             <Star size={18} />
           </div>
-          <h3 className="text-[15px] font-semibold text-ink-950">
-            {currentCustomTab ? `为「${currentCustomTab.name}」添加平台` : "打造你的专属热榜页"}
-          </h3>
-          <p className="mx-auto mt-1.5 max-w-md text-[12px] leading-relaxed text-ink-500">
-            在「{getTabLabel(category)}」里添加你常看的平台，或填写任意 JSON / RSS 接口地址接入自定义数据源，卡片可直接拖拽调整展示顺序。
-          </p>
+          {canManage ? (
+            <>
+              <h3 className="text-[15px] font-semibold text-ink-950">
+                {currentCustomTab ? `为「${currentCustomTab.name}」添加平台` : "打造你的专属热榜页"}
+              </h3>
+              <p className="mx-auto mt-1.5 max-w-md text-[12px] leading-relaxed text-ink-500">
+                在「{getTabLabel(category)}」里添加你常看的平台，或填写任意 JSON / RSS 接口地址接入自定义数据源，卡片可直接拖拽调整展示顺序。
+              </p>
 
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              onClick={() => openManager("platforms", category)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
-            >
-              <SlidersHorizontal size={13} />
-              挑选平台加入本页
-            </button>
-            <button
-              type="button"
-              onClick={() => openManager("custom", category)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-4 py-2 text-[12px] font-medium text-ink-800 hover:bg-surface-hover"
-            >
-              <Plus size={13} />
-              添加自定义 API 数据源
-            </button>
-          </div>
-
-          {catalog.length > 0 && (
-            <div className="mx-auto mt-6 max-w-xl border-t border-ink-100 pt-5">
-              <div className="mb-2.5 text-[11px] font-medium text-ink-400">热门平台一键添加</div>
-              <div className="flex flex-wrap justify-center gap-1.5">
-                {QUICK_PICK_IDS.map((pid) => {
-                  const p = catalog.find((c) => c.id === pid);
-                  if (!p) return null;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => void addPlatformToCurrentTab(p.id, p.name)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-ink-200 bg-canvas px-3 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
-                    >
-                      <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: p.color }} />
-                      <span>{p.name}</span>
-                      <Plus size={11} />
-                    </button>
-                  );
-                })}
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openManager("platforms", category)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
+                >
+                  <SlidersHorizontal size={13} />
+                  挑选平台加入本页
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openManager("custom", category)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-4 py-2 text-[12px] font-medium text-ink-800 hover:bg-surface-hover"
+                >
+                  <Plus size={13} />
+                  添加自定义 API 数据源
+                </button>
               </div>
-            </div>
+
+              {catalog.length > 0 && (
+                <div className="mx-auto mt-6 max-w-xl border-t border-ink-100 pt-5">
+                  <div className="mb-2.5 text-[11px] font-medium text-ink-400">热门平台一键添加</div>
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    {QUICK_PICK_IDS.map((pid) => {
+                      const p = catalog.find((c) => c.id === pid);
+                      if (!p) return null;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => void addPlatformToCurrentTab(p.id, p.name)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-ink-200 bg-canvas px-3 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: p.color }} />
+                          <span>{p.name}</span>
+                          <Plus size={11} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <h3 className="text-[15px] font-semibold text-ink-950">
+                「{getTabLabel(category)}」暂未配置平台
+              </h3>
+              <p className="mx-auto mt-1.5 max-w-md text-[12px] leading-relaxed text-ink-500">
+                可以切换到「全部平台」查看全网实时热榜聚合内容。
+              </p>
+              <div className="mt-5 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    userPickedCategoryRef.current = true;
+                    setCategory("all");
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
+                >
+                  查看全部平台
+                </button>
+              </div>
+            </>
           )}
         </div>
       ) : loading && boards.length === 0 ? (
@@ -1829,7 +1876,7 @@ export function RebangPanel({
           }
         >
           {filteredBoards.map((board) => {
-            const canDragBoard = selectedPlatform === "all" && filteredBoards.length > 1;
+            const canDragBoard = canManage && selectedPlatform === "all" && filteredBoards.length > 1;
             const isBoardDragging = draggingBoardId === board.id;
             const isBoardDragOver = dragOverBoardId === board.id && draggingBoardId !== null && draggingBoardId !== board.id;
             return (
@@ -1894,7 +1941,7 @@ export function RebangPanel({
                   <span className="font-mono text-[11px] tabular-nums text-ink-400">
                     {timeAgo(board.updatedAt)}
                   </span>
-                  {(board.id === "nga" || board.parentId === "nga") && (
+                  {canManage && (board.id === "nga" || board.parentId === "nga") && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1908,19 +1955,21 @@ export function RebangPanel({
                       <span>分区</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void toggleFavoritePlatform(board.id, board.name)}
-                    className={
-                      "inline-flex h-6 w-6 items-center justify-center rounded border transition-colors " +
-                      (favoriteSet.has(board.id)
-                        ? "border-brand-border bg-brand-subtle text-accent"
-                        : "border-ink-200 bg-surface text-ink-400 hover:bg-surface-hover hover:text-ink-900")
-                    }
-                    title={favoriteSet.has(board.id) ? "已在「我的」中（点击移出）" : "加入「我的」"}
-                  >
-                    <Star size={11} className={favoriteSet.has(board.id) ? "fill-current" : ""} />
-                  </button>
+                  {canManage && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleFavoritePlatform(board.id, board.name)}
+                      className={
+                        "inline-flex h-6 w-6 items-center justify-center rounded border transition-colors " +
+                        (favoriteSet.has(board.id)
+                          ? "border-brand-border bg-brand-subtle text-accent"
+                          : "border-ink-200 bg-surface text-ink-400 hover:bg-surface-hover hover:text-ink-900")
+                      }
+                      title={favoriteSet.has(board.id) ? "已在「我的」中（点击移出）" : "加入「我的」"}
+                    >
+                      <Star size={11} className={favoriteSet.has(board.id) ? "fill-current" : ""} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={refreshingIds[board.id]}
@@ -2395,24 +2444,26 @@ export function RebangPanel({
           />
         </div>
       )}
-      <RebangMineManager
-        key={`${managerOpen ? "open" : "closed"}-${managerSection}-${managerTabId}-${managerExpandNga ? "nga" : "std"}`}
-        open={managerOpen}
-        initialSection={managerSection}
-        initialTabId={managerTabId}
-        ngaOnly={managerExpandNga}
-        catalog={catalog}
-        providers={providers}
-        config={userConfig}
-        onClose={() => setManagerOpen(false)}
-        onUpdateFavorites={updateFavorites}
-        onUpdateAllOrder={updateAllOrder}
-        onUpdateCustomTab={updateCustomTab}
-        onCreateCustomTab={createCustomTab}
-        onDeleteCustomTab={deleteCustomTab}
-        onConfigChanged={handleConfigChanged}
-        onNotify={onNotify}
-      />
+      {canManage && (
+        <RebangMineManager
+          key={`${managerOpen ? "open" : "closed"}-${managerSection}-${managerTabId}-${managerExpandNga ? "nga" : "std"}`}
+          open={managerOpen}
+          initialSection={managerSection}
+          initialTabId={managerTabId}
+          ngaOnly={managerExpandNga}
+          catalog={catalog}
+          providers={providers}
+          config={userConfig}
+          onClose={() => setManagerOpen(false)}
+          onUpdateFavorites={updateFavorites}
+          onUpdateAllOrder={updateAllOrder}
+          onUpdateCustomTab={updateCustomTab}
+          onCreateCustomTab={createCustomTab}
+          onDeleteCustomTab={deleteCustomTab}
+          onConfigChanged={handleConfigChanged}
+          onNotify={onNotify}
+        />
+      )}
     </>
   );
 }

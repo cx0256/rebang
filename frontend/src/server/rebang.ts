@@ -1483,6 +1483,29 @@ function resolveRebangConfigKey(c?: Context): string {
   return REBANG_CONFIG_KEY;
 }
 
+function isRebangAdmin(c: Context): boolean {
+  try {
+    const id = resolveIdentity(c);
+    return id.isAdmin || (!config.adminToken && !id.adminLocked);
+  } catch {
+    return false;
+  }
+}
+
+/** 对非管理员访客脱敏自定义源配置，避免暴露私有接口地址、请求头或认证凭据 */
+function sanitizeRebangConfigForViewer(cfg: RebangUserConfig, isAdmin: boolean): RebangUserConfig {
+  if (isAdmin) return cfg;
+  return {
+    ...cfg,
+    customSources: cfg.customSources.map((s) => ({
+      ...s,
+      apiUrl: "",
+      headers: {},
+      body: undefined,
+    })),
+  };
+}
+
 function loadRebangUserConfig(configKey: string = REBANG_CONFIG_KEY): RebangUserConfig {
   try {
     let row = dbGet<{ value: string }>("SELECT value FROM settings WHERE key = ?", configKey);
@@ -1868,7 +1891,9 @@ function isBlockedPreviewHost(hostname: string): boolean {
     /^192\.168\./.test(h) ||
     /^169\.254\./.test(h) ||
     /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
-    /^fc|^fd|^fe80:/i.test(h)
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) ||
+    /^fc|^fd|^fe80:|^::ffff:/i.test(h) ||
+    /^(\d+|0x[0-9a-f]+)$/i.test(h)
   ) {
     return true;
   }
@@ -2600,9 +2625,10 @@ export function registerRebangRoutes(app: Hono): void {
       return c.json({ ok: false, error: "不允许预览内网地址" }, 403);
     }
 
+    const isAdmin = isRebangAdmin(c);
     const host = parsedUrl.hostname.toLowerCase();
     const cookieSite = detectCookieSiteFromHost(host);
-    const hostedCookie = cookieSite ? getCookieHeaderForSite(cookieSite) : null;
+    const hostedCookie = isAdmin && cookieSite ? getCookieHeaderForSite(cookieSite) : null;
     const cookieStamp = hostedCookie ? `${cookieSite}:${hostedCookie.updatedAt}` : "anon";
 
     const cacheKey = `${rawUrl}::${rawTitle}::p${pageNum}::${cookieStamp}`;
@@ -2754,7 +2780,7 @@ export function registerRebangRoutes(app: Hono): void {
   });
 
   app.get("/api/rebang/config", (c) => {
-    return c.json(loadRebangUserConfig(resolveRebangConfigKey(c)));
+    return c.json(sanitizeRebangConfigForViewer(loadRebangUserConfig(resolveRebangConfigKey(c)), isRebangAdmin(c)));
   });
 
   app.put("/api/rebang/config", async (c) => {
@@ -2794,7 +2820,7 @@ export function registerRebangRoutes(app: Hono): void {
   });
 
   app.get("/api/rebang/providers/nga/directory", async (c) => {
-    const force = c.req.query("refresh") === "1";
+    const force = c.req.query("refresh") === "1" && isRebangAdmin(c);
     const dir = await fetchNgaFullDirectory(force);
     return c.json({
       ok: true,
@@ -3173,14 +3199,14 @@ export function registerRebangRoutes(app: Hono): void {
       providers: REBANG_PROVIDERS,
       platforms,
       total: platforms.length,
-      config: userConfig,
+      config: sanitizeRebangConfigForViewer(userConfig, isRebangAdmin(c)),
     });
   });
 
   app.get("/api/rebang/all", async (c) => {
     const category = c.req.query("category") || "all";
     const platformsParam = c.req.query("platforms");
-    const forceRefresh = c.req.query("refresh") === "1";
+    const forceRefresh = c.req.query("refresh") === "1" && isRebangAdmin(c);
     const userConfig = loadRebangUserConfig(resolveRebangConfigKey(c));
     const customMap = new Map(userConfig.customSources.map((s) => [s.id, s]));
     const subBoardMap = new Map(userConfig.subBoards.map((s) => [s.id, s]));
@@ -3250,7 +3276,7 @@ export function registerRebangRoutes(app: Hono): void {
     if (!PLATFORM_MAP.has(platform) && !customMap.has(platform) && !subBoardMap.has(platform)) {
       return c.json({ error: `未找到平台: ${platform}` }, 404);
     }
-    const forceRefresh = c.req.query("refresh") === "1";
+    const forceRefresh = c.req.query("refresh") === "1" && isRebangAdmin(c);
     const board = await fetchPlatform(platform, forceRefresh, customMap, subBoardMap);
     return c.json(board);
   });

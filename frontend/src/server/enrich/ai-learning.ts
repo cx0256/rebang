@@ -452,6 +452,7 @@ export function recordHumanFeedback(
       tier: humanTier,
       humanReviewed: true,
       humanAction: input.action,
+      humanReviewedAt: now,
       ...(reason ? { humanReason: reason } : {}),
     };
     run(
@@ -462,7 +463,8 @@ export function recordHumanFeedback(
               category = ?,
               ai_quality = COALESCE(?, ai_quality),
               deal_tier = ?,
-              status = ?
+              status = ?,
+              ai_reviewed_at = ?
         WHERE id = ?`,
       JSON.stringify(nextAiObj),
       humanKeep,
@@ -471,8 +473,27 @@ export function recordHumanFeedback(
       humanQuality,
       humanTier,
       nextStatus,
+      now,
       item.id,
     );
+
+    // 同步清理或更新管理员单条默认档位覆盖，避免误放拦截后再放行到指定档位时被旧覆盖干扰
+    if (input.action === "override_reject") {
+      run("DELETE FROM admin_tier_overrides WHERE item_id = ?", item.id);
+    } else if (input.action === "override_keep" && isDealTier(input.tier)) {
+      run(
+        `INSERT INTO admin_tier_overrides (item_id, tier, note, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(item_id) DO UPDATE SET
+           tier = excluded.tier,
+           note = excluded.note,
+           updated_at = excluded.updated_at`,
+        item.id,
+        input.tier,
+        reason || "误杀放行定档",
+        now,
+      );
+    }
 
     // 若属于人工分类/形态改判，同步写入 item_classification_overrides 防止后续重审覆盖
     if (input.action === "override_meta" || input.action === "override_keep") {

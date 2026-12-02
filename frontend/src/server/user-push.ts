@@ -21,6 +21,7 @@ import { matchesEntryNoise } from "./enrich/ai.ts";
 import { URGENT, hasValueSignal } from "./enrich/noise.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
+import { resolveTiersForItems } from "./tier-engine.ts";
 
 /* ------------------------------------------------------------------ *
  * 个人推送配置
@@ -364,9 +365,18 @@ function decideForUser(item: FreshItem, s: PushSettings, subHits: string[], rout
   if (s.prioritizeSubscribed && subHits.length > 0) {
     return { push: true, reason: routeTag + "订阅命中：" + subHits.join("/"), urgent: true, route };
   }
+  if (item.dealTier === "urgent") {
+    return { push: true, reason: routeTag + "🚨 紧急神车/BUG价", urgent: true, route };
+  }
+  if (item.dealTier === "high") {
+    return { push: true, reason: routeTag + "🔥 高价值大毛", urgent: false, route };
+  }
   if (s.instantOnCodes && item.codes.length > 0) return { push: true, reason: routeTag + "含兑换码", urgent: true, route };
   if (s.instantOnUrgent && URGENT.test(item.title) && item.score >= 40) {
     return { push: true, reason: routeTag + "限量/限时", urgent: true, route };
+  }
+  if (item.dealTier === "daily") {
+    return { push: false, reason: routeTag + "日常羊毛汇总", urgent: false, route };
   }
   const gate = route ? Math.max(s.instantScore, route.minScore) : s.instantScore;
   if (item.score >= gate) return { push: true, reason: routeTag + "高分 " + Math.round(item.score), urgent: false, route };
@@ -474,19 +484,38 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
     .filter((it) => passesPushFilters({ ...it, sourceId }, s));
   if (!candidates.length) return 0;
 
-  const deduper = s.dedupeByTitle ? new TitleDeduper(candidates, recentUserSeeds(user.userId, true)) : null;
+  // 个人推送严格遵循 5 级优先级（P1 用户单条 > P2 用户偏好 > P3 管理员默认 > P4 大数据共识 > P5 AI 初始）
+  const userTiers = resolveTiersForItems(
+    candidates.map((it) => ({
+      id: it.id,
+      title: it.title,
+      summary: it.summary ?? null,
+      category: it.category ?? null,
+      kind: it.kind ?? null,
+      ai_keep: it.aiKeep === null || it.aiKeep === undefined ? null : it.aiKeep ? 1 : 0,
+      deal_tier: it.dealTier ?? null,
+    })),
+    user.userId,
+  );
+  const personalizedCandidates = candidates.map((it) => ({
+    ...it,
+    dealTier: userTiers.get(it.id)?.effectiveTier ?? it.dealTier ?? null,
+  }));
+
+  const deduper = s.dedupeByTitle ? new TitleDeduper(personalizedCandidates, recentUserSeeds(user.userId, true)) : null;
   const quiet = isQuietNow(s);
 
   const instant: { it: FreshItem; reason: string; subHits: string[]; route: PushRoute | null }[] = [];
   const batched: { it: FreshItem; reason: string; subHits: string[]; route: PushRoute | null }[] = [];
 
-  for (const it of candidates) {
+  for (const it of personalizedCandidates) {
     if (deduper?.isDuplicate(it)) continue;
     const subHits = matchUserSubscriptions(it, subKeywords);
     const route = hasRoutes ? matchRoute({ ...it, sourceId }, s.routes) : null;
     if (hasRoutes && !route) continue;
     const d = decideForUser(it, s, subHits, route);
-    if (d.push && !quiet) {
+    const bypassQuiet = it.dealTier === "urgent" && s.urgentBypassQuiet;
+    if (d.push && (!quiet || bypassQuiet)) {
       instant.push({ it, reason: d.reason, subHits, route });
       deduper?.markSeen(it);
       continue;

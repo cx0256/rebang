@@ -2,6 +2,7 @@ import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useS
 import {
   Activity,
   AlignJustify,
+  ArrowUpDown,
   Bell,
   Bot,
   Check,
@@ -9,6 +10,7 @@ import {
   ChevronRight,
   Download,
   EyeOff,
+  Filter,
   Link2,
   LayoutGrid,
   Loader2,
@@ -395,9 +397,14 @@ export function App() {
   const [obtain, setObtain] = useState(initialFeed.obtain);
   const [kindFilter, setKindFilter] = useState(initialFeed.kindFilter);
   const [preset, setPreset] = useState(initialFeed.preset);
-  const [offlineAiMode, setOfflineAiMode] = useState<"kept" | "urgent" | "high" | "daily" | "low_price" | "all">("kept");
-  const [offlinePlatform, setOfflinePlatform] = useState<"all" | DealPlatform>("all");
-  const [offlineChannel, setOfflineChannel] = useState<"all" | DealChannel>("all");
+  const [offlineAiMode, setOfflineAiMode] = useState<"kept" | "urgent" | "high" | "daily" | "all" | "rejected">("kept");
+  const [rejectSource, setRejectSource] = useState<"all" | "human" | "ai">("all");
+  const [offlinePlatforms, setOfflinePlatforms] = useState<DealPlatform[]>([]);
+  const [offlineChannels, setOfflineChannels] = useState<DealChannel[]>([]);
+  const [facetOpen, setFacetOpen] = useState(false);
+  const [draftPlatforms, setDraftPlatforms] = useState<DealPlatform[]>([]);
+  const [draftChannels, setDraftChannels] = useState<DealChannel[]>([]);
+  const facetRef = useRef<HTMLDivElement | null>(null);
   const [lowPriceOnly, setLowPriceOnly] = useState(false);
   const [offlineLive, setOfflineLive] = useState(true);
   const [offlineCountdown, setOfflineCountdown] = useState(5);
@@ -434,7 +441,14 @@ export function App() {
   const [unreadOnly, setUnreadOnly] = useState(initialFeed.unreadOnly);
   /** 移动端：顶部筛选面板（含快捷视图、数据源与筛选条）展开态 */
   const [mobileFilterBar, setMobileFilterBar] = useState(false);
-  const [advancedFilters, setAdvancedFilters] = useState(false);
+  /** 高级筛选独立弹出面板状态与草稿值（点「应用」后统一生效，避免行内展开挤压工具栏） */
+  const [advOpen, setAdvOpen] = useState(false);
+  const advRef = useRef<HTMLDivElement | null>(null);
+  const [draftKind, setDraftKind] = useState(initialFeed.kindFilter);
+  const [draftLang, setDraftLang] = useState<"all" | "zh" | "en">(initialFeed.lang);
+  const [draftPriceCap, setDraftPriceCap] = useState(initialFeed.priceCap);
+  const [draftObtain, setDraftObtain] = useState(initialFeed.obtain);
+  const [draftMinScore, setDraftMinScore] = useState(initialFeed.minScore);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -519,6 +533,32 @@ export function App() {
     return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onEscape); };
   }, [catOpen]);
 
+  useEffect(() => {
+    if (!facetOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (facetRef.current && !facetRef.current.contains(e.target as Node)) setFacetOpen(false);
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setFacetOpen(false); facetRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    };
+    document.addEventListener("mousedown", onDoc); document.addEventListener("keydown", onEscape);
+    return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onEscape); };
+  }, [facetOpen]);
+
+  useEffect(() => {
+    if (!advOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (advRef.current && !advRef.current.contains(e.target as Node)) setAdvOpen(false);
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setAdvOpen(false); advRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    };
+    document.addEventListener("mousedown", onDoc); document.addEventListener("keydown", onEscape);
+    return () => { document.removeEventListener("mousedown", onDoc); document.removeEventListener("keydown", onEscape); };
+  }, [advOpen]);
+
   const feedState = useMemo<FeedState>(() => ({
     preset, search: debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly,
   }), [preset, debounced, source, categories, lang, sort, range, priceCap, minScore, obtain, kindFilter, unreadOnly]);
@@ -536,17 +576,26 @@ export function App() {
     setKindFilter("auto");
     setObtain("auto");
     setPriceCap("auto");
+    if (nextKey === "offline") setLang("all");
     setCategories((cur) => {
       const allowed = new Set(categoriesForPreset(nextKey));
       return cur.filter((c) => allowed.has(c));
     });
   }, []);
 
-  const activeFilterCount = countAdditionalFilters(feedState);
+  const activeFilterCount =
+    countAdditionalFilters(feedState) +
+    (preset === "offline" ? offlinePlatforms.length + offlineChannels.length : 0) +
+    (lowPriceOnly ? 1 : 0);
 
   const resetFilters = useCallback(() => {
     setSource("");
     setCategories([]);
+    setOfflinePlatforms([]);
+    setOfflineChannels([]);
+    setDraftPlatforms([]);
+    setDraftChannels([]);
+    setLowPriceOnly(false);
     setLang("all");
     setSearch("");
     setDebounced("");
@@ -561,6 +610,9 @@ export function App() {
   const removeFilter = useCallback((key: FilterKey, value?: string) => {
     if (key === "search") { setSearch(""); setDebounced(""); }
     else if (key === "category") { if (value) setCategories((cur) => cur.filter((c) => c !== value)); }
+    else if (key === "platform") { if (value) setOfflinePlatforms((cur) => cur.filter((p) => p !== value)); }
+    else if (key === "channel") { if (value) setOfflineChannels((cur) => cur.filter((c) => c !== value)); }
+    else if (key === "lowPrice") setLowPriceOnly(false);
     else if (key === "source") setSource("");
     else if (key === "lang") setLang("all");
     else if (key === "price") setPriceCap("auto");
@@ -570,11 +622,27 @@ export function App() {
     else if (key === "kind") setKindFilter("auto");
     else if (key === "unread") setUnreadOnly(false);
   }, []);
+  // 非管理员无权访问「已拦截 / 含待审」视图，鉴权完成后自动回退至普通严选视图
+  useEffect(() => {
+    if (!authChecked) return;
+    if (!adminReady) {
+      if (preset === "rejected") setPreset("verified");
+      if (offlineAiMode === "rejected" || offlineAiMode === "all") setOfflineAiMode("kept");
+    }
+  }, [authChecked, adminReady, preset, offlineAiMode]);
+
   const identityScope = `${me?.id ?? "guest"}:${adminReady}`;
-  const stats = useApi<Stats>(statsQuery ? `/api/stats?${statsQuery}` : "/api/stats", identityScope);
-  const offlineStatsParams = new URLSearchParams({ mode: offlineAiMode });
-  if (offlinePlatform !== "all") offlineStatsParams.set("dealPlatform", offlinePlatform);
-  if (offlineChannel !== "all") offlineStatsParams.set("dealChannel", offlineChannel);
+  const isRejectedView = preset === "rejected" || (preset === "offline" && offlineAiMode === "rejected");
+  const stats = useApi<Stats>(
+    isRejectedView && !adminReady ? null : statsQuery ? `/api/stats?${statsQuery}` : "/api/stats",
+    identityScope,
+  );
+  const offlineStatsParams = new URLSearchParams({
+    mode: !adminReady && (offlineAiMode === "rejected" || offlineAiMode === "all") ? "kept" : offlineAiMode,
+  });
+  if (offlinePlatforms.length) offlineStatsParams.set("dealPlatform", offlinePlatforms.join(","));
+  if (offlineChannels.length) offlineStatsParams.set("dealChannel", offlineChannels.join(","));
+  if (lowPriceOnly) offlineStatsParams.set("lowPriceOnly", "1");
   const offlineStatsUrl = `/api/ai/offline/stats?${offlineStatsParams.toString()}`;
   const offlineAi = useApi<{
     total: number;
@@ -598,7 +666,7 @@ export function App() {
   }>(tab === "feed" && preset === "offline" ? offlineStatsUrl : null, identityScope);
   const offlineFacetSuffix =
     preset === "offline"
-      ? `${offlinePlatform !== "all" ? `&dealPlatform=${offlinePlatform}` : ""}${offlineChannel !== "all" ? `&dealChannel=${offlineChannel}` : ""}`
+      ? `${offlinePlatforms.length ? `&dealPlatform=${offlinePlatforms.join(",")}` : ""}${offlineChannels.length ? `&dealChannel=${offlineChannels.join(",")}` : ""}`
       : "";
   const offlineAiSuffix =
     preset === "offline"
@@ -608,18 +676,21 @@ export function App() {
             ? "&aiOnly=1&tier=urgent,high"
             : offlineAiMode === "daily"
               ? "&aiOnly=1&tier=daily"
-              : offlineAiMode === "low_price"
-                ? "&aiOnly=1&priceSignal=record_low,great_deal"
-                : offlineAiMode === "kept"
+              : offlineAiMode === "rejected"
+                ? `&rejectedOnly=1&status=all&hideRejected=0${rejectSource !== "all" ? `&rejectSource=${rejectSource}` : ""}`
+                : offlineAiMode === "kept" || (!adminReady && offlineAiMode === "all")
                   ? "&aiOnly=1"
                   : "") + offlineFacetSuffix
-      : "";
-  const lowPriceSuffix = lowPriceOnly && !(preset === "offline" && offlineAiMode === "low_price")
-    ? "&priceSignal=record_low,great_deal"
-    : "";
+      : preset === "rejected" && rejectSource !== "all"
+        ? `&rejectSource=${rejectSource}`
+        : "";
+  const lowPriceSuffix = lowPriceOnly ? "&priceSignal=record_low,great_deal" : "";
   const guestIds = guestMode && (preset === "starred" || preset === "hidden")
     ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
-  const items = useApi<{ total: number; items: Item[] }>(`/api/items?${query}${offlineAiSuffix}${lowPriceSuffix}${guestIds}`, identityScope);
+  const items = useApi<{ total: number; items: Item[] }>(
+    isRejectedView && !adminReady ? null : `/api/items?${query}${offlineAiSuffix}${lowPriceSuffix}${guestIds}`,
+    identityScope,
+  );
 
   // 「实物福利」前端 5 秒倒计时自动刷新（后端保持 2 秒极速入库；前端每 5 秒同步一次，有新线报立刻无感刷新列表）
   useEffect(() => {
@@ -644,9 +715,10 @@ export function App() {
           kept?: number;
           urgentCount?: number;
           highCount?: number;
+          rejected?: number;
           pending?: number;
         };
-        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.pending ?? 0}`;
+        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.rejected ?? 0}:${j.pending ?? 0}`;
         if (!offlineSigRef.current) {
           offlineSigRef.current = sig;
         } else if (sig !== offlineSigRef.current) {
@@ -1004,6 +1076,24 @@ export function App() {
     blockRules.reload();
     setRelatedMap({});
   }, [items, stats, sources, runs, blockRules]);
+
+  const quickRestoreItem = useCallback(async (target: Item) => {
+    if (!adminReady) return;
+    const res = await fetch("/api/ai/feedback", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ itemId: target.id, action: "override_keep" }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      notify(data.error ?? t("放行失败，请重试"));
+      return;
+    }
+    refreshAll();
+    offlineAi.reload();
+    ai.reload();
+    notify(t("已误杀放行并恢复到列表（同时教给 AI）"));
+  }, [adminReady, notify, refreshAll, offlineAi, ai]);
 
   const markVisibleRead = useCallback(async () => {
     const page = guestMode ? selectGuestItems(items.data?.items ?? [], guest, preset, unreadOnly) : items.data?.items ?? [];
@@ -1567,6 +1657,24 @@ export function App() {
                       {p.label}
                     </button>
                   ))}
+                  {adminReady && (
+                    <button
+                      key="rejected"
+                      type="button"
+                      aria-pressed={preset === "rejected"}
+                      onClick={() => switchPreset("rejected")}
+                      title={t("仅管理员可见：查看全站被 AI 或人工误放拦截的内容")}
+                      className="whitespace-nowrap transition-colors"
+                    >
+                      <ShieldBan size={11} />
+                      {t("已拦截")}
+                      {typeof stats.data?.totals.aiRejected === "number" && stats.data.totals.aiRejected > 0 && (
+                        <span className="ml-0.5 font-mono text-[10.5px] opacity-75">
+                          ({stats.data.totals.aiRejected})
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </div>
                 {(channelScroll.left || channelScroll.right) && <button type="button" className="channel-scroll-control" aria-label={channelScroll.right ? t("更多频道") : t("前面频道")}
                   onClick={() => channelRef.current?.scrollBy({ left: channelScroll.right ? 240 : -240, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}>
@@ -1599,84 +1707,42 @@ export function App() {
               </div>
 
               <FeedToolbar
-                policyLabels={policyLabels}
+                policyLabels={preset === "offline" && offlineAiMode === "rejected" ? [t("已拦截（仅管理员）")] : policyLabels}
                 loading={items.loading}
                 total={items.data?.total ?? 0}
                 view={viewMode}
                 onView={updateViewMode}
-                showSummary={showRowSummary || preset === "offline"}
+                showSummary={showRowSummary || preset === "offline" || preset === "rejected"}
                 canToggleSummary={viewMode === "compact"}
                 onToggleSummary={toggleRowSummary}
                 canMarkRead={visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
               />
-              {preset === "offline" && (
-                <div className="border-b border-ink-100 bg-brand-subtle/30 px-3.5 py-2 text-[12px] sm:px-6">
+              {preset === "rejected" && adminReady && (
+                <div className="border-b border-alert-border/40 bg-alert-subtle/30 px-3.5 py-2 text-[12px] sm:px-6">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="inline-flex items-center gap-1 font-semibold text-accent">
-                        <Sparkles size={13} />
-                        AI 智能筛选
+                      <span className="inline-flex items-center gap-1 font-semibold text-alert">
+                        <ShieldBan size={13} />
+                        {t("已拦截内容（仅管理员可见）")}
                       </span>
-                      {adminReady && offlineAi.data?.profiles && offlineAi.data.profiles.length > 0 ? (
-                        <select
-                          aria-label={t("切换 AI 模型")}
-                          disabled={offlineSwitchingModel || offlineReviewing}
-                          value={offlineAi.data.activeProfileId ?? ""}
-                          onChange={(e) => void switchOfflineAiModel(e.target.value)}
-                          className="h-7 max-w-[220px] rounded-md border border-brand-border/70 bg-surface py-0 pl-2.5 text-[11.5px] leading-[26px] font-medium text-ink-800 outline-none focus:border-accent disabled:opacity-50"
-                          title={t("快速切换 AI 模型（含中国电信星辰大模型与 DeepSeek）")}
-                        >
-                          {offlineAi.data.profiles.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name} {p.hasKey ? "✓" : "(需配 Key)"}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        adminReady && offlineAi.data?.model && (
-                          <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-ink-500">
-                            {offlineAi.data.model}
-                          </span>
-                        )
-                      )}
-                      {adminReady && (
-                        <button
-                          type="button"
-                          onClick={() => handleTab("ai")}
-                          className="rounded px-1.5 py-0.5 text-[11px] text-ink-500 transition-colors hover:bg-surface hover:text-accent"
-                          title={t("前往 AI 引擎管理模型密钥、参数与新增模型")}
-                        >
-                          模型管理
-                        </button>
-                      )}
-                      <div className="ml-0.5 flex flex-wrap items-center gap-1">
+                      <div className="ml-1 flex flex-wrap items-center gap-1">
                         {(
                           [
-                            { key: "kept", label: `全部严选${offlineAi.data ? ` (${offlineAi.data.kept})` : ""}`, title: "全部通过 AI 审核保留的实物福利" },
-                            { key: "urgent", label: `🚨 紧急神车${offlineAi.data ? ` (${offlineAi.data.urgentCount ?? 0})` : ""}`, title: "仅看 P0 紧急神车 / BUG 价（同时也已纳入「高价值」列表）" },
-                            {
-                              key: "high",
-                              label: `🔥 高价值${offlineAi.data ? ` (${offlineAi.data.highCount ?? 0})` : ""}`,
-                              title: offlineAi.data
-                                ? `含 🚨 紧急神车 (${offlineAi.data.urgentCount ?? 0}) + 高价值大毛，适合作为日常审核主列表`
-                                : "包含紧急神车与高价值大毛",
-                            },
-                            { key: "daily", label: `💙 日常羊毛${offlineAi.data ? ` (${offlineAi.data.dailyCount ?? 0})` : ""}`, title: "常规满减、日常凑单和小额优惠" },
-                            { key: "low_price", label: `📉 破史低/低于均价${offlineAi.data ? ` (${offlineAi.data.lowPriceCount ?? 0})` : ""}`, title: "低于历史最低价或低于近90天均价 15%+" },
-                            { key: "all", label: `含待审${offlineAi.data ? ` (${offlineAi.data.kept + offlineAi.data.pending})` : ""}`, title: "包含尚未完成 AI 审核的新入库条目" },
+                            { key: "all", label: t("全部拦截") },
+                            { key: "human", label: t("🚫 人工误放拦截") },
+                            { key: "ai", label: t("🤖 AI 自动拦截") },
                           ] as const
                         ).map((opt) => (
                           <button
                             key={opt.key}
                             type="button"
-                            aria-pressed={offlineAiMode === opt.key}
-                            title={opt.title}
-                            onClick={() => setOfflineAiMode(opt.key)}
+                            aria-pressed={rejectSource === opt.key}
+                            onClick={() => setRejectSource(opt.key)}
                             className={
                               "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
-                              (offlineAiMode === opt.key
-                                ? "border-brand-border bg-accent-solid text-on-solid"
+                              (rejectSource === opt.key
+                                ? "border-alert bg-alert-solid text-on-solid"
                                 : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
                             }
                           >
@@ -1685,32 +1751,64 @@ export function App() {
                         ))}
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
-                      <button
-                        type="button"
-                        onClick={() => setOfflineLive((v) => !v)}
-                        title={offlineLive ? t("前端每 5 秒自动检测刷新（后端 2 秒实时采集），点击暂停") : t("已暂停页面自动刷新，点击恢复 5 秒倒计时刷新")}
-                        className={
-                          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors " +
-                          (offlineLive
-                            ? "border-deal-border bg-deal-subtle text-deal"
-                            : "border-ink-200 bg-surface text-ink-500 hover:text-ink-800")
-                        }
-                      >
-                        <span className={"h-1.5 w-1.5 rounded-full " + (offlineLive ? "bg-deal animate-pulse" : "bg-ink-400")} />
-                        {offlineLive ? (offlineChecking ? "刷新中…" : `实时监控 ${offlineCountdown}s`) : "已暂停刷新"}
-                      </button>
-                      {offlineAi.data && (
-                        <span>
-                          已拦截低质 <strong className="font-mono text-ink-800">{offlineAi.data.rejected}</strong> 条
-                          {offlineAi.data.pending > 0 && (
-                            <>
-                              {" · "}待审 <strong className="font-mono text-accent">{offlineAi.data.pending}</strong> 条
-                            </>
-                          )}
+                    <span className="text-[11px] text-ink-500">
+                      {t("按最近拦截时间排序 · 点条目可在「档位」中一键放行并定档，或直接点右侧「放行」")}
+                    </span>
+                  </div>
+                </div>
+              )}
+              {preset === "offline" && (
+                <div className="border-b border-ink-100 bg-brand-subtle/30 px-3.5 py-2 text-[12px] sm:px-6">
+                  {/* 「AI 智能筛选」模块：仅管理员可见（模型切换、模型管理、拦截/待审计数、立即 AI 筛选） */}
+                  {adminReady && (
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-brand-border/25 pb-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 font-semibold text-accent">
+                          <Sparkles size={13} />
+                          {t("AI 智能筛选")}
                         </span>
-                      )}
-                      {adminReady && (
+                        {offlineAi.data?.profiles && offlineAi.data.profiles.length > 0 ? (
+                          <select
+                            aria-label={t("切换 AI 模型")}
+                            disabled={offlineSwitchingModel || offlineReviewing}
+                            value={offlineAi.data.activeProfileId ?? ""}
+                            onChange={(e) => void switchOfflineAiModel(e.target.value)}
+                            className="h-7 max-w-[220px] rounded-md border border-brand-border/70 bg-surface py-0 pl-2.5 text-[11.5px] leading-[26px] font-medium text-ink-800 outline-none focus:border-accent disabled:opacity-50"
+                            title={t("快速切换 AI 模型（含中国电信星辰大模型与 DeepSeek）")}
+                          >
+                            {offlineAi.data.profiles.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} {p.hasKey ? "✓" : "(需配 Key)"}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          offlineAi.data?.model && (
+                            <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-ink-500">
+                              {offlineAi.data.model}
+                            </span>
+                          )
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleTab("ai")}
+                          className="rounded px-1.5 py-0.5 text-[11px] text-ink-500 transition-colors hover:bg-surface hover:text-accent"
+                          title={t("前往 AI 引擎管理模型密钥、参数与新增模型")}
+                        >
+                          {t("模型管理")}
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
+                        {offlineAi.data && (
+                          <span>
+                            已拦截低质 <strong className="font-mono text-ink-800">{offlineAi.data.rejected}</strong> 条
+                            {offlineAi.data.pending > 0 && (
+                              <>
+                                {" · "}待审 <strong className="font-mono text-accent">{offlineAi.data.pending}</strong> 条
+                              </>
+                            )}
+                          </span>
+                        )}
                         <button
                           type="button"
                           disabled={offlineReviewing || offlineSwitchingModel}
@@ -1726,112 +1824,116 @@ export function App() {
                               ? `立即 AI 筛选 (${offlineAi.data.pending})`
                               : "重新 AI 筛选"}
                         </button>
-                      )}
+                      </div>
                     </div>
-                  </div>
-                  {/* 双维度分类切换：平台（京东/淘宝/拼多多等） + 渠道（好单/微博/酷安等） */}
-                  <div className="mt-2 space-y-1.5 border-t border-brand-border/25 pt-2">
-                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("按平台筛选")}>
-                      <span className="w-9 shrink-0 text-[11px] font-semibold text-ink-500">{t("平台")}</span>
-                      <button
-                        type="button"
-                        aria-pressed={offlinePlatform === "all"}
-                        onClick={() => setOfflinePlatform("all")}
-                        className={
-                          "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
-                          (offlinePlatform === "all"
-                            ? "border-brand-border bg-accent-solid text-on-solid"
-                            : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
-                        }
-                      >
-                        {t("全部")}
-                      </button>
-                      {DEAL_PLATFORMS.map((pl) => {
-                        const count = offlineAi.data?.byPlatform?.[pl.key];
-                        const active = offlinePlatform === pl.key;
-                        return (
-                          <button
-                            key={pl.key}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => setOfflinePlatform((cur) => (cur === pl.key ? "all" : pl.key))}
-                            className={
-                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
-                              (active
-                                ? "border-brand-border bg-accent-solid text-on-solid"
-                                : count === 0
-                                  ? "border-ink-200/70 bg-surface/60 text-ink-400 hover:bg-surface-hover hover:text-ink-700"
-                                  : "border-ink-200 bg-surface text-ink-700 hover:bg-surface-hover hover:text-ink-950")
-                            }
-                          >
-                            <span>{pl.label}</span>
-                            {typeof count === "number" && (
-                              <span className={"font-mono text-[10.5px] tabular-nums " + (active ? "opacity-85" : "text-ink-400")}>
-                                {count}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                      {(offlinePlatform !== "all" || offlineChannel !== "all") && (
+                  )}
+
+                  {/* 价值档位标签 + 实时监控（普通用户仅见档位与监控；管理员额外见含待审/已拦截） */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { key: "kept" as const, label: `全部严选${offlineAi.data ? ` (${offlineAi.data.kept})` : ""}`, title: "全部精选实物福利", danger: false },
+                          { key: "urgent" as const, label: `🚨 紧急神车${offlineAi.data ? ` (${offlineAi.data.urgentCount ?? 0})` : ""}`, title: "仅看紧急神车 / BUG 价（同时也已纳入「高价值」列表）", danger: false },
+                          {
+                            key: "high" as const,
+                            label: `🔥 高价值${offlineAi.data ? ` (${offlineAi.data.highCount ?? 0})` : ""}`,
+                            title: offlineAi.data
+                              ? `含 🚨 紧急神车 (${offlineAi.data.urgentCount ?? 0}) + 高价值大毛`
+                              : "包含紧急神车与高价值大毛",
+                            danger: false,
+                          },
+                          { key: "daily" as const, label: `💙 日常羊毛${offlineAi.data ? ` (${offlineAi.data.dailyCount ?? 0})` : ""}`, title: "常规满减、日常凑单和小额优惠", danger: false },
+                          ...(adminReady
+                            ? [
+                                {
+                                  key: "all" as const,
+                                  label: `含待审${offlineAi.data ? ` (${offlineAi.data.kept + offlineAi.data.pending})` : ""}`,
+                                  title: "仅管理员可见：包含尚未完成 AI 审核的新入库条目",
+                                  danger: false,
+                                },
+                                {
+                                  key: "rejected" as const,
+                                  label: `🚫 已拦截${offlineAi.data ? ` (${offlineAi.data.rejected})` : ""}`,
+                                  title: "仅管理员可见：查看被 AI 自动拦截及管理员手动「误放拦截」的实物福利",
+                                  danger: true,
+                                },
+                              ]
+                            : []),
+                        ]
+                      ).map((opt) => (
                         <button
+                          key={opt.key}
                           type="button"
-                          onClick={() => {
-                            setOfflinePlatform("all");
-                            setOfflineChannel("all");
-                          }}
-                          className="ml-auto inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-surface"
+                          aria-pressed={offlineAiMode === opt.key}
+                          title={opt.title}
+                          onClick={() => setOfflineAiMode(opt.key)}
+                          className={
+                            "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
+                            (offlineAiMode === opt.key
+                              ? opt.danger
+                                ? "border-alert bg-alert-solid text-on-solid"
+                                : "border-brand-border bg-accent-solid text-on-solid"
+                              : opt.danger
+                                ? "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle"
+                                : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
+                          }
                         >
-                          <X size={11} />
-                          {t("重置平台/渠道")}
+                          {opt.label}
                         </button>
-                      )}
+                      ))}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("按渠道筛选")}>
-                      <span className="w-9 shrink-0 text-[11px] font-semibold text-ink-500">{t("渠道")}</span>
-                      <button
-                        type="button"
-                        aria-pressed={offlineChannel === "all"}
-                        onClick={() => setOfflineChannel("all")}
-                        className={
-                          "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
-                          (offlineChannel === "all"
-                            ? "border-brand-border bg-accent-solid text-on-solid"
-                            : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
-                        }
-                      >
-                        {t("全部")}
-                      </button>
-                      {DEAL_CHANNELS.map((ch) => {
-                        const count = offlineAi.data?.byChannel?.[ch.key];
-                        const active = offlineChannel === ch.key;
-                        return (
+                    <button
+                      type="button"
+                      onClick={() => setOfflineLive((v) => !v)}
+                      title={offlineLive ? t("前端每 5 秒自动检测刷新（后端 2 秒实时采集），点击暂停") : t("已暂停页面自动刷新，点击恢复 5 秒倒计时刷新")}
+                      className={
+                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors " +
+                        (offlineLive
+                          ? "border-deal-border bg-deal-subtle text-deal"
+                          : "border-ink-200 bg-surface text-ink-500 hover:text-ink-800")
+                      }
+                    >
+                      <span className={"h-1.5 w-1.5 rounded-full " + (offlineLive ? "bg-deal animate-pulse" : "bg-ink-400")} />
+                      {offlineLive ? (offlineChecking ? "刷新中…" : `实时监控 ${offlineCountdown}s`) : "已暂停刷新"}
+                    </button>
+                  </div>
+
+                  {/* 管理员「已拦截」子筛选：区分人工误放拦截 vs AI 自动拦截 */}
+                  {adminReady && offlineAiMode === "rejected" && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-alert-border/30 pt-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-alert">{t("拦截来源")}</span>
+                        {(
+                          [
+                            { key: "all", label: t("全部拦截") },
+                            { key: "human", label: t("🚫 人工误放拦截") },
+                            { key: "ai", label: t("🤖 AI 自动拦截") },
+                          ] as const
+                        ).map((opt) => (
                           <button
-                            key={ch.key}
+                            key={opt.key}
                             type="button"
-                            aria-pressed={active}
-                            onClick={() => setOfflineChannel((cur) => (cur === ch.key ? "all" : ch.key))}
+                            aria-pressed={rejectSource === opt.key}
+                            onClick={() => setRejectSource(opt.key)}
                             className={
-                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
-                              (active
-                                ? "border-brand-border bg-accent-solid text-on-solid"
-                                : count === 0
-                                  ? "border-ink-200/70 bg-surface/60 text-ink-400 hover:bg-surface-hover hover:text-ink-700"
-                                  : "border-ink-200 bg-surface text-ink-700 hover:bg-surface-hover hover:text-ink-950")
+                              "rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors " +
+                              (rejectSource === opt.key
+                                ? "border-alert bg-alert-solid text-on-solid"
+                                : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
                             }
                           >
-                            <span>{ch.label}</span>
-                            {typeof count === "number" && (
-                              <span className={"font-mono text-[10.5px] tabular-nums " + (active ? "opacity-85" : "text-ink-400")}>
-                                {count}
-                              </span>
-                            )}
+                            {opt.label}
                           </button>
-                        );
-                      })}
+                        ))}
+                      </div>
+                      <span className="text-[11px] text-ink-500">
+                        {t("仅管理员可见 · 点开条目切到任意档位或点右侧「放行」即可恢复")}
+                      </span>
                     </div>
-                  </div>
-                  {offlineModelError && (
+                  )}
+
+                  {adminReady && offlineModelError && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-alert-border bg-alert-subtle px-2.5 py-1.5 text-[11px] text-alert">
                       <span>{offlineModelError}</span>
                       <div className="flex items-center gap-2">
@@ -1858,263 +1960,767 @@ export function App() {
                   )}
                 </div>
               )}
-              {/* 40px 细线筛选条（根据当前频道自适应隐藏无关的价格/方式筛选） */}
+              {/* 统一 32px 筛选与排序工具栏：左区（维度筛选）｜中区（快捷开关）｜右区（排序+搜索） */}
               <div
                 className={
                   "feed-controls border-b border-ink-200 bg-surface px-3.5 py-2.5 sm:px-6 sm:py-2 " +
                   (mobileFilterBar ? "block" : "hidden sm:block")
                 }
               >
-                <div className="flex flex-wrap items-center gap-1">
-                  {/* 分类多选浮层（展开查看全部分类） */}
-                  <div className="filter-category relative" ref={catRef}>
-                    <button
-                      type="button"
-                      aria-expanded={catOpen} aria-controls="category-filter-options"
-                      onClick={() => setCatOpen((v) => !v)}
-                      className={
-                        "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] transition-colors " +
-                        (categories.length
-                          ? "border-brand-border bg-brand-subtle font-medium text-accent"
-                          : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
-                      }
-                    >
-                      <span>
-                        {categories.length === 0
-                          ? t("分类")
-                          : categories.length === 1
-                            ? t("分类：{name}", { name: t(categoryLabelForPreset(categories[0]!, preset)) })
-                            : t("分类：已选 {n} 项", { n: categories.length })}
-                      </span>
-                      <ChevronDown size={12} />
-                    </button>
-                    {catOpen && (
-                      <div id="category-filter-options" role="group" aria-label={t("筛选分类")} className="pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[260px] p-2.5 shadow-lg">
-                        <div className="mb-2 flex items-center justify-between text-[11px] text-ink-500">
-                          <span>{preset === "news" ? t("要闻栏目（支持多选）") : preset === "info" ? t("行业资讯栏目（支持多选）") : preset === "deal" ? t("好价分类（支持多选）") : preset === "opensource" ? t("开源方向（支持多选）") : t("福利分类（支持多选）")}</span>
-                          {categories.length > 0 && (
+                {(() => {
+                  const isOfflinePreset = preset === "offline";
+                  const showCatFilter = categoriesForPreset(preset).length > 1;
+                  const showDealAdvanced = preset !== "news" && preset !== "info" && preset !== "opensource";
+                  const showLangFilter = !isOfflinePreset;
+                  const advancedActiveCount =
+                    (kindFilter !== "auto" ? 1 : 0) +
+                    (showLangFilter && lang !== "all" ? 1 : 0) +
+                    (minScore !== "all" ? 1 : 0) +
+                    (showDealAdvanced && priceCap !== "auto" ? 1 : 0) +
+                    (showDealAdvanced && obtain !== "auto" ? 1 : 0);
+                  const draftAdvCount =
+                    (draftKind !== "auto" ? 1 : 0) +
+                    (showLangFilter && draftLang !== "all" ? 1 : 0) +
+                    (draftMinScore !== "all" ? 1 : 0) +
+                    (showDealAdvanced && draftPriceCap !== "auto" ? 1 : 0) +
+                    (showDealAdvanced && draftObtain !== "auto" ? 1 : 0);
+                  const kindDefaultLabel =
+                    preset === "verified" ? t("默认（真福利）") : preset === "deal" ? t("默认（好价）") : preset === "opensource" ? t("默认（开源）") : preset === "news" ? t("默认（要闻）") : preset === "info" ? t("默认（资讯）") : t("默认（全部）");
+                  const obtainDefaultLabel = preset === "verified" ? t("默认（白嫖+条件）") : t("不限");
+                  const kindOptions = isOfflinePreset
+                    ? [
+                        { key: "auto", label: t("全部") },
+                        { key: "deal", label: t("特价好价") },
+                        { key: "freebie", label: t("白嫖福利") },
+                        { key: "info", label: t("活动攻略") },
+                      ]
+                    : [
+                        { key: "auto", label: kindDefaultLabel },
+                        { key: "all", label: t("全部（含其它）") },
+                        ...KIND_ORDER.map((k) => ({ key: k, label: t(KIND_LABEL[k] ?? k) })),
+                      ];
+                  const obtainOptions = isOfflinePreset
+                    ? [
+                        { key: "auto", label: t("不限") },
+                        { key: "free", label: t("直接白嫖") },
+                        { key: "conditional", label: t("有条件领取") },
+                        { key: "lottery", label: t("抽奖/开奖") },
+                        { key: "paid", label: t("需付费") },
+                      ]
+                    : [
+                        { key: "auto", label: obtainDefaultLabel },
+                        { key: "all", label: t("全部（含抽奖/试用）") },
+                        { key: "free", label: t("仅直接白嫖") },
+                        { key: "conditional", label: t("有条件领取") },
+                        { key: "lottery", label: t("抽奖/开奖") },
+                        { key: "trial", label: t("免费试用") },
+                        { key: "promo", label: t("推广/引流") },
+                        { key: "paid", label: t("需付费") },
+                      ];
+
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
+                      {/* 左区：核心条件筛选组 */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {/* 分类多选浮层（仅多分类频道显示；实物福利由「平台 / 渠道」承载分类维度） */}
+                        {showCatFilter && (
+                          <div className="filter-category filter-popover relative" ref={catRef}>
                             <button
                               type="button"
-                              onClick={() => setCategories([])}
-                              className="font-medium text-accent hover:underline"
+                              aria-expanded={catOpen} aria-controls="category-filter-options"
+                              onClick={() => {
+                                setFacetOpen(false);
+                                setAdvOpen(false);
+                                setCatOpen((v) => !v);
+                              }}
+                              className={
+                                "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors " +
+                                (categories.length
+                                  ? "border-brand-border bg-brand-subtle text-accent"
+                                  : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                              }
                             >
-                              {t("清空")}
+                              <span>
+                                {categories.length === 0
+                                  ? t("分类")
+                                  : categories.length === 1
+                                    ? t("分类：{name}", { name: t(categoryLabelForPreset(categories[0]!, preset)) })
+                                    : t("分类：{n} 项", { n: categories.length })}
+                              </span>
+                              <ChevronDown size={12} className={"text-ink-400 transition-transform " + (catOpen ? "rotate-180" : "")} />
+                            </button>
+                            {catOpen && (
+                              <div id="category-filter-options" role="group" aria-label={t("筛选分类")} className="filter-popover-panel pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[268px] p-3 shadow-xl">
+                                <div className="mb-2 flex items-center justify-between text-[11px] text-ink-500">
+                                  <span>{preset === "news" ? t("要闻栏目（支持多选）") : preset === "info" ? t("行业资讯栏目（支持多选）") : preset === "deal" ? t("好价分类（支持多选）") : preset === "opensource" ? t("开源方向（支持多选）") : t("福利分类（支持多选）")}</span>
+                                  {categories.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setCategories([])}
+                                      className="font-medium text-accent hover:underline"
+                                    >
+                                      {t("清空")}
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="grid max-h-[240px] grid-cols-2 gap-1.5 overflow-auto">
+                                  {(() => {
+                                    const countMap = new Map((stats.data?.byCategory ?? []).map((c) => [c.category ?? "other", c.n]));
+                                    const allowed = categoriesForPreset(preset);
+                                    const ordered = [...allowed].sort((a, b) => (countMap.get(b) ?? 0) - (countMap.get(a) ?? 0));
+                                    return ordered.map((key) => {
+                                      const n = countMap.get(key) ?? 0;
+                                      const checked = categories.includes(key);
+                                      return (
+                                        <button
+                                          key={key}
+                                          type="button"
+                                          aria-pressed={checked}
+                                          onClick={() =>
+                                            setCategories((cur) =>
+                                              cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key],
+                                            )
+                                          }
+                                          className={
+                                            "flex items-center justify-between rounded-md border px-2 py-1 text-left text-[12px] transition-colors " +
+                                            (checked
+                                              ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                              : n > 0
+                                                ? "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100"
+                                                : "border-ink-100 bg-canvas/70 text-ink-400 hover:bg-ink-100")
+                                          }
+                                        >
+                                          <span className="truncate">{t(categoryLabelForPreset(key, preset))}</span>
+                                          <span className={"ml-1 font-mono text-[11px] " + (checked ? "text-accent/75" : "text-ink-400")}>
+                                            {n}
+                                          </span>
+                                        </button>
+                                      );
+                                    });
+                                  })()}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 平台/渠道多选筛选浮层（实物福利专用） */}
+                        {preset === "offline" && (() => {
+                          const totalSelected = offlinePlatforms.length + offlineChannels.length;
+                          const singleLabel =
+                            totalSelected === 1
+                              ? offlinePlatforms.length === 1
+                                ? `${t("平台")}：${DEAL_PLATFORMS.find((p) => p.key === offlinePlatforms[0])?.label ?? offlinePlatforms[0]}`
+                                : `${t("渠道")}：${DEAL_CHANNELS.find((c) => c.key === offlineChannels[0])?.label ?? offlineChannels[0]}`
+                              : null;
+                          const toggleDraftPlatform = (key: DealPlatform) =>
+                            setDraftPlatforms((cur) => (cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key]));
+                          const toggleDraftChannel = (key: DealChannel) =>
+                            setDraftChannels((cur) => (cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key]));
+
+                          return (
+                            <div className="filter-popover relative" ref={facetRef}>
+                              <button
+                                type="button"
+                                aria-expanded={facetOpen}
+                                aria-controls="facet-filter-options"
+                                onClick={() => {
+                                  setCatOpen(false);
+                                  setAdvOpen(false);
+                                  if (!facetOpen) {
+                                    setDraftPlatforms(offlinePlatforms);
+                                    setDraftChannels(offlineChannels);
+                                  }
+                                  setFacetOpen((v) => !v);
+                                }}
+                                className={
+                                  "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors " +
+                                  (totalSelected > 0
+                                    ? "border-brand-border bg-brand-subtle text-accent"
+                                    : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                                }
+                              >
+                                <Filter size={12} />
+                                <span>
+                                  {totalSelected === 0
+                                    ? t("平台 / 渠道")
+                                    : singleLabel ?? t("平台 / 渠道")}
+                                </span>
+                                {totalSelected > 1 && (
+                                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent-solid px-1 font-mono text-[10.5px] leading-none text-on-solid">
+                                    {totalSelected}
+                                  </span>
+                                )}
+                                <ChevronDown size={12} className={"text-ink-400 transition-transform " + (facetOpen ? "rotate-180" : "")} />
+                              </button>
+                              {facetOpen && (
+                                <div
+                                  id="facet-filter-options"
+                                  role="dialog"
+                                  aria-label={t("按平台与渠道筛选")}
+                                  className="filter-popover-panel pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[330px] p-3.5 shadow-xl sm:w-[400px]"
+                                >
+                                  <div className="space-y-1">
+                                    <div className="text-[13px] font-semibold text-ink-950">{t("按平台与渠道筛选")}</div>
+                                    <p className="text-[11.5px] text-ink-500">{t("可多选，选中项之间的内容都会显示")}</p>
+                                    <p className="text-[11px] text-ink-400">{t("未选条件——显示全部内容")}</p>
+                                  </div>
+
+                                  <div className="mt-3 max-h-[340px] space-y-3.5 overflow-auto pr-0.5">
+                                    <div>
+                                      <div className="mb-2 flex items-baseline gap-1.5">
+                                        <span className="text-[12px] font-semibold text-ink-900">{t("平台")}</span>
+                                        <span className="text-[11px] text-ink-400">{t("购物平台（可多选）")}</span>
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {DEAL_PLATFORMS.map((pl) => {
+                                          const checked = draftPlatforms.includes(pl.key);
+                                          const count = offlineAi.data?.byPlatform?.[pl.key];
+                                          return (
+                                            <button
+                                              key={pl.key}
+                                              type="button"
+                                              role="checkbox"
+                                              aria-checked={checked}
+                                              onClick={() => toggleDraftPlatform(pl.key)}
+                                              className={
+                                                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors " +
+                                                (checked
+                                                  ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                  : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                              }
+                                            >
+                                              <span
+                                                className={
+                                                  "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors " +
+                                                  (checked
+                                                    ? "border-accent bg-accent-solid text-on-solid"
+                                                    : "border-ink-300 bg-surface")
+                                                }
+                                              >
+                                                {checked && <Check size={10} strokeWidth={3} />}
+                                              </span>
+                                              <span>{pl.label}</span>
+                                              {typeof count === "number" && (
+                                                <span className={"font-mono text-[10.5px] tabular-nums " + (checked ? "text-accent/80" : "text-ink-400")}>
+                                                  {count}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    <div>
+                                      <div className="mb-2 flex items-baseline gap-1.5">
+                                        <span className="text-[12px] font-semibold text-ink-900">{t("渠道")}</span>
+                                        <span className="text-[11px] text-ink-400">{t("线报来源（可多选）")}</span>
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {DEAL_CHANNELS.map((ch) => {
+                                          const checked = draftChannels.includes(ch.key);
+                                          const count = offlineAi.data?.byChannel?.[ch.key];
+                                          return (
+                                            <button
+                                              key={ch.key}
+                                              type="button"
+                                              role="checkbox"
+                                              aria-checked={checked}
+                                              onClick={() => toggleDraftChannel(ch.key)}
+                                              className={
+                                                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition-colors " +
+                                                (checked
+                                                  ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                  : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                              }
+                                            >
+                                              <span
+                                                className={
+                                                  "inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border transition-colors " +
+                                                  (checked
+                                                    ? "border-accent bg-accent-solid text-on-solid"
+                                                    : "border-ink-300 bg-surface")
+                                                }
+                                              >
+                                                {checked && <Check size={10} strokeWidth={3} />}
+                                              </span>
+                                              <span>{ch.label}</span>
+                                              {typeof count === "number" && (
+                                                <span className={"font-mono text-[10.5px] tabular-nums " + (checked ? "text-accent/80" : "text-ink-400")}>
+                                                  {count}
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="mt-3.5 flex items-center justify-between border-t border-ink-100 pt-2.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDraftPlatforms([]);
+                                        setDraftChannels([]);
+                                        setOfflinePlatforms([]);
+                                        setOfflineChannels([]);
+                                        setFacetOpen(false);
+                                      }}
+                                      className="text-[12px] text-ink-500 transition-colors hover:text-ink-900"
+                                    >
+                                      {t("全部（清除筛选）")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOfflinePlatforms(draftPlatforms);
+                                        setOfflineChannels(draftChannels);
+                                        setFacetOpen(false);
+                                      }}
+                                      className="rounded-full bg-solid px-4 py-1 text-[12px] font-medium text-on-solid transition-opacity hover:opacity-90"
+                                    >
+                                      {t("应用")}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* 时间窗口下拉（统一 h-8 与 Lucide 箭头，与两侧筛选器严格对齐） */}
+                        <div className="relative inline-flex items-center">
+                          <select
+                            value={range}
+                            onChange={(e) => setRange(e.target.value)}
+                            className={
+                              "h-8 cursor-pointer appearance-none rounded-md border pr-7 pl-2.5 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
+                              (range !== "auto"
+                                ? "border-brand-border bg-brand-subtle text-accent"
+                                : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                            }
+                            title={t("发布时间窗口")}
+                          >
+                            <option value="auto">
+                              {t("时间：")}{preset === "verified" ? t("7天内") : t("不限")}
+                            </option>
+                            <option value="all">{t("时间：不限")}</option>
+                            <option value="1d">{t("24 小时内")}</option>
+                            <option value="3d">{t("3 天内")}</option>
+                            <option value="7d">{t("一周内")}</option>
+                            <option value="30d">{t("一个月内")}</option>
+                          </select>
+                          <ChevronDown size={12} className="pointer-events-none absolute right-2 text-ink-400" />
+                        </div>
+
+                        {/* 高级筛选独立选择面板（弹出式，不挤占工具栏行内空间） */}
+                        <div className="filter-popover relative" ref={advRef}>
+                          <button
+                            type="button"
+                            aria-expanded={advOpen}
+                            aria-controls="advanced-filter-panel"
+                            onClick={() => {
+                              setCatOpen(false);
+                              setFacetOpen(false);
+                              if (!advOpen) {
+                                setDraftKind(kindFilter);
+                                setDraftLang(lang);
+                                setDraftPriceCap(priceCap);
+                                setDraftObtain(obtain);
+                                setDraftMinScore(minScore);
+                              }
+                              setAdvOpen((v) => !v);
+                            }}
+                            className={
+                              "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors " +
+                              (advancedActiveCount > 0 || advOpen
+                                ? "border-brand-border bg-brand-subtle text-accent"
+                                : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                            }
+                          >
+                            <SlidersHorizontal size={12} />
+                            <span>{t("高级筛选")}</span>
+                            {advancedActiveCount > 0 && (
+                              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent-solid px-1 font-mono text-[10.5px] leading-none text-on-solid">
+                                {advancedActiveCount}
+                              </span>
+                            )}
+                            <ChevronDown size={12} className={"text-ink-400 transition-transform " + (advOpen ? "rotate-180" : "")} />
+                          </button>
+
+                          {advOpen && (
+                            <div
+                              id="advanced-filter-panel"
+                              role="dialog"
+                              aria-label={t("高级筛选条件")}
+                              className="filter-popover-panel pop-enter panel absolute top-full left-0 z-40 mt-1.5 w-[336px] p-3.5 shadow-xl sm:w-[440px]"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink-950">
+                                    <span>{t("高级筛选")}</span>
+                                    {draftAdvCount > 0 && (
+                                      <span className="rounded-full bg-brand-subtle px-2 py-0.5 text-[10.5px] font-medium text-accent">
+                                        {t("已选 {n} 项", { n: draftAdvCount })}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-ink-500">
+                                    {isOfflinePreset
+                                      ? t("按价格、福利类型、获取方式与评分组合，点击应用后生效")
+                                      : t("按形态、价格、方式、语言与评分精确组合，点击应用后生效")}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setAdvOpen(false)}
+                                  aria-label={t("关闭高级筛选")}
+                                  className="inline-flex !min-h-0 h-6 w-6 items-center justify-center rounded-md text-ink-400 hover:bg-surface-hover hover:text-ink-800"
+                                >
+                                  <X size={13} />
+                                </button>
+                              </div>
+
+                              <div className="mt-3 max-h-[380px] space-y-3.5 overflow-auto pr-0.5">
+                                {/* 实物福利将最常用的「价格上限」置顶；其它频道保持「内容形态」在首位 */}
+                                {isOfflinePreset && showDealAdvanced && (
+                                  <div>
+                                    <div className="mb-1.5 text-[12px] font-semibold text-ink-900">{t("价格上限")}</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {[
+                                        { key: "auto", label: t("不限") },
+                                        { key: "free", label: t("仅白嫖 (0 元)") },
+                                        { key: "5", label: t("≤ 5 元") },
+                                        { key: "10", label: t("≤ 10 元") },
+                                        { key: "30", label: t("≤ 30 元") },
+                                        { key: "100", label: t("≤ 100 元") },
+                                      ].map((opt) => {
+                                        const active = draftPriceCap === opt.key || (opt.key === "auto" && draftPriceCap === "all");
+                                        return (
+                                          <button
+                                            key={opt.key}
+                                            type="button"
+                                            aria-pressed={active}
+                                            onClick={() => setDraftPriceCap(opt.key)}
+                                            className={
+                                              "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                              (active
+                                                ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                            }
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* 福利类型（实物福利精简版）/ 内容形态（其它频道完整版） */}
+                                <div>
+                                  <div className="mb-1.5 text-[12px] font-semibold text-ink-900">
+                                    {isOfflinePreset ? t("福利类型") : t("内容形态")}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {kindOptions.map((opt) => {
+                                      const active = draftKind === opt.key || (isOfflinePreset && opt.key === "auto" && draftKind === "all");
+                                      return (
+                                        <button
+                                          key={opt.key}
+                                          type="button"
+                                          aria-pressed={active}
+                                          onClick={() => setDraftKind(opt.key)}
+                                          className={
+                                            "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                            (active
+                                              ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                              : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                          }
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {/* 价格上限（非实物福利的福利/好价类频道） */}
+                                {!isOfflinePreset && showDealAdvanced && (
+                                  <div>
+                                    <div className="mb-1.5 text-[12px] font-semibold text-ink-900">{t("价格上限")}</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {[
+                                        { key: "auto", label: t("不限") },
+                                        { key: "free", label: t("仅白嫖 (0 元)") },
+                                        { key: "5", label: t("≤ 5 元") },
+                                        { key: "10", label: t("≤ 10 元") },
+                                        { key: "30", label: t("≤ 30 元") },
+                                        { key: "100", label: t("≤ 100 元") },
+                                      ].map((opt) => {
+                                        const active = draftPriceCap === opt.key || (opt.key === "auto" && draftPriceCap === "all");
+                                        return (
+                                          <button
+                                            key={opt.key}
+                                            type="button"
+                                            aria-pressed={active}
+                                            onClick={() => setDraftPriceCap(opt.key)}
+                                            className={
+                                              "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                              (active
+                                                ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                            }
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* 获取方式 */}
+                                {showDealAdvanced && (
+                                  <div>
+                                    <div className="mb-1.5 text-[12px] font-semibold text-ink-900">{t("获取方式")}</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {obtainOptions.map((opt) => {
+                                        const active = draftObtain === opt.key || (isOfflinePreset && opt.key === "auto" && draftObtain === "all");
+                                        return (
+                                          <button
+                                            key={opt.key}
+                                            type="button"
+                                            aria-pressed={active}
+                                            title={opt.key !== "auto" && opt.key !== "all" ? t(OBTAIN_HINT[opt.key] ?? "") : undefined}
+                                            onClick={() => setDraftObtain(opt.key)}
+                                            className={
+                                              "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                              (active
+                                                ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                            }
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* 标题语言（仅含外文源频道显示） + 最低评分 */}
+                                <div className={showLangFilter ? "grid grid-cols-1 gap-3 sm:grid-cols-2" : ""}>
+                                  {showLangFilter && (
+                                    <div>
+                                      <div className="mb-1.5 text-[12px] font-semibold text-ink-900">{t("标题语言")}</div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {(
+                                          [
+                                            { key: "all", label: t("全部") },
+                                            { key: "zh", label: t("仅中文") },
+                                            { key: "en", label: t("仅英文") },
+                                          ] as const
+                                        ).map((opt) => {
+                                          const active = draftLang === opt.key;
+                                          return (
+                                            <button
+                                              key={opt.key}
+                                              type="button"
+                                              aria-pressed={active}
+                                              onClick={() => setDraftLang(opt.key)}
+                                              className={
+                                                "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                                (active
+                                                  ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                  : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                              }
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div>
+                                    <div className="mb-1.5 text-[12px] font-semibold text-ink-900">{t("最低评分")}</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {[
+                                        { key: "all", label: t("不限") },
+                                        { key: "50", label: "≥ 50" },
+                                        { key: "60", label: "≥ 60" },
+                                        { key: "70", label: "≥ 70" },
+                                      ].map((opt) => {
+                                        const active = draftMinScore === opt.key;
+                                        return (
+                                          <button
+                                            key={opt.key}
+                                            type="button"
+                                            aria-pressed={active}
+                                            onClick={() => setDraftMinScore(opt.key)}
+                                            className={
+                                              "rounded-full border px-2.5 py-1 text-[11.5px] transition-colors " +
+                                              (active
+                                                ? "border-brand-border bg-brand-subtle font-medium text-accent"
+                                                : "border-ink-200 bg-surface text-ink-700 hover:border-ink-300 hover:bg-surface-hover")
+                                            }
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="mt-3.5 flex items-center justify-between border-t border-ink-100 pt-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDraftKind("auto");
+                                    setDraftLang("all");
+                                    setDraftPriceCap("auto");
+                                    setDraftObtain("auto");
+                                    setDraftMinScore("all");
+                                    setKindFilter("auto");
+                                    setLang("all");
+                                    setPriceCap("auto");
+                                    setObtain("auto");
+                                    setMinScore("all");
+                                    setAdvOpen(false);
+                                  }}
+                                  className="text-[12px] text-ink-500 transition-colors hover:text-ink-900"
+                                >
+                                  {t("重置高级筛选")}
+                                </button>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setAdvOpen(false)}
+                                    className="rounded-full px-3 py-1 text-[12px] text-ink-500 hover:bg-surface-hover hover:text-ink-800"
+                                  >
+                                    {t("取消")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setKindFilter(draftKind);
+                                      setLang(draftLang);
+                                      setPriceCap(draftPriceCap);
+                                      setObtain(draftObtain);
+                                      setMinScore(draftMinScore);
+                                      setAdvOpen(false);
+                                    }}
+                                    className="rounded-full bg-solid px-4 py-1 text-[12px] font-medium text-on-solid transition-opacity hover:opacity-90"
+                                  >
+                                    {t("应用")}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-ink-200 lg:block" />
+
+                      {/* 中区：高频一键开关 */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {showDealAdvanced && (
+                          <button
+                            type="button"
+                            aria-pressed={lowPriceOnly}
+                            onClick={() => setLowPriceOnly((v) => !v)}
+                            title={t("仅显示破历史低价或低于近90天均价 15%+ 的标品商品")}
+                            className={
+                              "inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-[12px] font-medium transition-colors active:scale-[0.97] " +
+                              (lowPriceOnly
+                                ? "border-deal-border bg-deal-subtle text-deal"
+                                : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                            }
+                          >
+                            <span>📉 {t("破史低/低于均价")}</span>
+                            {preset === "offline" && typeof offlineAi.data?.lowPriceCount === "number" && (
+                              <span className={"font-mono text-[11px] tabular-nums " + (lowPriceOnly ? "text-deal/80" : "text-ink-400")}>
+                                ({offlineAi.data.lowPriceCount})
+                              </span>
+                            )}
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          aria-pressed={unreadOnly}
+                          onClick={() => setUnreadOnly((v) => !v)}
+                          className={
+                            "inline-flex h-8 items-center rounded-md border px-2.5 text-[12px] font-medium transition-colors active:scale-[0.97] " +
+                            (unreadOnly
+                              ? "border-brand-border bg-brand-subtle text-accent"
+                              : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                          }
+                        >
+                          {t("未读")}
+                        </button>
+                      </div>
+
+                      {/* 右区：排序与关键字搜索（靠右收束对齐） */}
+                      <div className="ml-auto flex w-full items-center gap-1.5 sm:w-auto">
+                        <div className="relative inline-flex shrink-0 items-center">
+                          <ArrowUpDown size={12} className="pointer-events-none absolute left-2.5 text-ink-400" />
+                          <select
+                            value={sort}
+                            onChange={(e) => setSort(e.target.value)}
+                            className={
+                              "h-8 cursor-pointer appearance-none rounded-md border pr-7 pl-7 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
+                              (sort !== "newest"
+                                ? "border-brand-border bg-brand-subtle text-accent"
+                                : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                            }
+                            title={t("排序方式")}
+                          >
+                            <option value="newest">{t("最新")}</option>
+                            <option value="score">{t("高分")}</option>
+                            <option value="oldest">{t("最早")}</option>
+                            <option value="expiring">{t("快截止")}</option>
+                            {preset !== "news" && preset !== "info" && <option value="price_asc">{t("低价")}</option>}
+                          </select>
+                          <ChevronDown size={12} className="pointer-events-none absolute right-2 text-ink-400" />
+                        </div>
+
+                        <div className="relative flex min-w-0 flex-1 items-center sm:w-[220px] sm:flex-none lg:w-[250px]">
+                          <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-400" />
+                          <input
+                            type="text"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape" && search) setSearch("");
+                            }}
+                            aria-label={t("关键字搜索")}
+                            placeholder={t("搜关键字（空格多词，-词排除）")}
+                            className="h-8 w-full rounded-md border border-ink-200 bg-surface pr-7 pl-8 text-[12px] text-ink-900 placeholder:text-ink-400 outline-none transition-colors focus:border-accent"
+                          />
+                          {search && (
+                            <button
+                              type="button"
+                              onClick={() => setSearch("")}
+                              title={t("清空关键字")}
+                              aria-label={t("清空关键字")}
+                              className="absolute right-1.5 inline-flex !min-h-0 h-5 w-5 items-center justify-center rounded text-ink-400 hover:bg-ink-100 hover:text-ink-800"
+                            >
+                              <X size={12} />
                             </button>
                           )}
                         </div>
-                        <div className="grid max-h-[240px] grid-cols-2 gap-1 overflow-auto">
-                          {(() => {
-                            const countMap = new Map((stats.data?.byCategory ?? []).map((c) => [c.category ?? "other", c.n]));
-                            const allowed = categoriesForPreset(preset);
-                            const ordered = [...allowed].sort((a, b) => (countMap.get(b) ?? 0) - (countMap.get(a) ?? 0));
-                            return ordered.map((key) => {
-                              const n = countMap.get(key) ?? 0;
-                              const checked = categories.includes(key);
-                              return (
-                                <button
-                                  key={key}
-                                  type="button"
-                                  aria-pressed={checked}
-                                  onClick={() =>
-                                    setCategories((cur) =>
-                                      cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key],
-                                    )
-                                  }
-                                  className={
-                                    "flex items-center justify-between rounded border px-2 py-1 text-left text-[12px] transition-colors " +
-                                    (checked
-                                      ? "border-brand-border bg-brand-subtle font-medium text-accent"
-                                      : n > 0
-                                        ? "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100"
-                                        : "border-ink-100 bg-canvas/70 text-ink-400 hover:bg-ink-100")
-                                  }
-                                >
-                                  <span className="truncate">{t(categoryLabelForPreset(key, preset))}</span>
-                                  <span className={"ml-1 font-mono text-[11px] " + (checked ? "text-accent/75" : "text-ink-400")}>
-                                    {n}
-                                  </span>
-                                </button>
-                              );
-                            });
-                          })()}
-                        </div>
                       </div>
-                    )}
-                  </div>
-
-                  {/* 内容形态筛选 */}
-                  {advancedFilters && <select
-                    value={kindFilter}
-                    onChange={(e) => setKindFilter(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                    title={t("内容形态")}
-                  >
-                    <option value="auto">{t("形态：")}{preset === "verified" ? t("真福利") : preset === "deal" ? t("好价") : preset === "opensource" ? t("开源") : preset === "news" ? t("要闻") : preset === "info" ? t("资讯") : t("全部")}</option>
-                    <option value="all">{t("形态：全部（含其它）")}</option>
-                    {KIND_ORDER.map((k) => (
-                      <option key={k} value={k}>
-                        {t(KIND_LABEL[k] ?? k)}
-                      </option>
-                    ))}
-                  </select>}
-
-                  {advancedFilters && <>
-                  {/* 语言筛选 */}
-                  <select
-                    value={lang}
-                    onChange={(e) => setLang(e.target.value as "all" | "zh" | "en")}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                    title={t("按标题语言筛选")}
-                  >
-                    <option value="all">{t("语言：全部")}</option>
-                    <option value="zh">{t("仅看中文")}</option>
-                    <option value="en">{t("仅看英文")}</option>
-                  </select>
-                  </>}
-
-                  {advancedFilters && preset !== "news" && preset !== "info" && preset !== "opensource" && (
-                    <>
-                      <select
-                        value={priceCap}
-                        onChange={(e) => setPriceCap(e.target.value)}
-                        className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                        title={t("价格上限")}
-                      >
-                        <option value="auto">
-                          {t("价格：不限")}
-                        </option>
-                        <option value="all">{t("价格：不限")}</option>
-                        <option value="free">{t("仅白嫖 (0 元)")}</option>
-                        <option value="5">{t("≤ 5 元")}</option>
-                        <option value="10">{t("≤ 10 元")}</option>
-                        <option value="30">{t("≤ 30 元")}</option>
-                        <option value="100">{t("≤ 100 元")}</option>
-                      </select>
-
-                      {advancedFilters && <select
-                        value={obtain}
-                        onChange={(e) => setObtain(e.target.value)}
-                        className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                        title={t(OBTAIN_HINT[obtain] ?? "获取方式")}
-                      >
-                        <option value="auto">
-                          {t("方式：")}{preset === "verified" ? t("白嫖+条件") : t("不限")}
-                        </option>
-                        <option value="all">{t("方式：全部（含抽奖/试用）")}</option>
-                        <option value="free">{t("仅直接白嫖")}</option>
-                        <option value="conditional">{t("有条件领取")}</option>
-                        <option value="lottery">{t("抽奖/开奖")}</option>
-                        <option value="trial">{t("免费试用")}</option>
-                        <option value="promo">{t("推广/引流")}</option>
-                        <option value="paid">{t("需付费")}</option>
-                      </select>}
-                    </>
-                  )}
-
-                  <select
-                    value={range}
-                    onChange={(e) => setRange(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                    title={t("发布时间窗口")}
-                  >
-                    <option value="auto">
-                      {t("时间：")}{preset === "verified" ? t("7天内") : t("不限")}
-                    </option>
-                    <option value="all">{t("时间：不限")}</option>
-                    <option value="1d">{t("24 小时内")}</option>
-                    <option value="3d">{t("3 天内")}</option>
-                    <option value="7d">{t("一周内")}</option>
-                    <option value="30d">{t("一个月内")}</option>
-                  </select>
-
-                  {advancedFilters && <select
-                    value={minScore}
-                    onChange={(e) => setMinScore(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                    title={t("最低评分")}
-                  >
-                    <option value="all">{t("评分：不限")}</option>
-                    <option value="50">{t("≥ 50 分")}</option>
-                    <option value="60">{t("≥ 60 分")}</option>
-                    <option value="70">{t("≥ 70 分")}</option>
-                  </select>}
-                  <button type="button" aria-label={advancedFilters ? t("收起高级筛选") : t("高级筛选")} aria-expanded={advancedFilters} onClick={() => setAdvancedFilters((v) => !v)} className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-accent hover:bg-brand-subtle">
-                    <SlidersHorizontal size={12} /> {advancedFilters ? t("收起高级筛选") : t("高级筛选")}
-                    {(kindFilter !== "auto" || obtain !== "auto" || minScore !== "all") && <span className="h-1.5 w-1.5 rounded-full bg-accent-solid" aria-label={t("高级条件已生效")} />}
-                  </button>
-
-                  <select
-                    value={sort}
-                    onChange={(e) => setSort(e.target.value)}
-                    className="h-7 rounded-md border border-transparent bg-canvas px-2 text-[12px] font-medium text-ink-600 outline-none hover:bg-canvas-subtle hover:text-ink-900 focus:border-accent"
-                    title={t("排序方式")}
-                  >
-                    <option value="newest">{t("最新")}</option>
-                    <option value="score">{t("高分")}</option>
-                    <option value="oldest">{t("最早")}</option>
-                    <option value="expiring">{t("快截止")}</option>
-                    {preset !== "news" && preset !== "info" && <option value="price_asc">{t("低价")}</option>}
-                  </select>
-
-                  <button
-                    type="button"
-                    aria-pressed={unreadOnly}
-                    onClick={() => setUnreadOnly((v) => !v)}
-                    className={
-                      "h-8 rounded-md border px-2.5 text-[12px] font-medium transition-colors active:scale-[0.97] " +
-                      (unreadOnly
-                        ? "border-brand-border bg-brand-subtle text-accent"
-                        : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle")
-                    }
-                  >
-                    {t("未读")}
-                  </button>
-
-                  {preset !== "news" && preset !== "info" && preset !== "opensource" && (
-                    <button
-                      type="button"
-                      aria-pressed={lowPriceOnly}
-                      onClick={() => setLowPriceOnly((v) => !v)}
-                      title={t("仅显示破历史低价或低于近90天均价 15%+ 的标品商品")}
-                      className={
-                        "h-8 rounded-md border px-2.5 text-[12px] font-medium transition-colors active:scale-[0.97] " +
-                        (lowPriceOnly
-                          ? "border-deal-border bg-deal-subtle text-deal"
-                          : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle")
-                      }
-                    >
-                      📉 {t("破史低/低于均价")}
-                    </button>
-                  )}
-
-                  {/* 频道内联关键字搜索框（支持空格多词 AND 与 -词 排除） */}
-                  <div className="relative ml-auto flex min-w-[180px] flex-1 items-center sm:max-w-[280px]">
-                    <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-400" />
-                    <input
-                      type="text"
-                      value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape" && search) setSearch("");
-                      }}
-                      aria-label={t("关键字搜索")}
-                      placeholder={t("搜关键字（空格多词，-词排除）")}
-                      className="h-8 w-full rounded-md border border-ink-200 bg-surface pr-7 pl-8 text-[12px] text-ink-900 placeholder:text-ink-400 outline-none transition-colors focus:border-accent"
-                    />
-                    {search && (
-                      <button
-                        type="button"
-                        onClick={() => setSearch("")}
-                        title={t("清空关键字")}
-                        aria-label={t("清空关键字")}
-                        className="absolute right-1.5 inline-flex !min-h-0 h-5 w-5 items-center justify-center rounded text-ink-400 hover:bg-ink-100 hover:text-ink-800"
-                      >
-                        <X size={12} />
-                      </button>
-                    )}
-                  </div>
-
-                </div>
+                    </div>
+                  );
+                })()}
                 {/* 移动端：快捷视图与数据源折进这个面板，排在筛选条之后 */}
                 <ActiveFilters
                   state={feedState}
@@ -2122,6 +2728,11 @@ export function App() {
                   onReset={resetFilters}
                   sourceName={sourceName}
                   categoryName={(category) => t(categoryLabelForPreset(category, preset))}
+                  platforms={preset === "offline" ? offlinePlatforms : undefined}
+                  channels={preset === "offline" ? offlineChannels : undefined}
+                  lowPriceOnly={lowPriceOnly}
+                  platformName={(k) => DEAL_PLATFORMS.find((p) => p.key === k)?.label ?? k}
+                  channelName={(k) => DEAL_CHANNELS.find((c) => c.key === k)?.label ?? k}
                 />
                 {tab === "feed" && mobileFilterBar && (
                   <details className="mobile-source"><summary>{t("快捷视图与数据源")}</summary>{sourcePanelNode}</details>
@@ -2151,7 +2762,7 @@ export function App() {
                     <Fragment key={item.id}>
                       <CompactRow
                         item={item}
-                        showSummary={showRowSummary || preset === "offline"}
+                        showSummary={showRowSummary || preset === "offline" || preset === "rejected"}
                         sourceName={sourceName}
                         selected={detail?.id === item.id}
                         onPatch={patch}
@@ -2159,6 +2770,7 @@ export function App() {
                         onQuickBlock={setQuickBlock}
                         onCopyCode={copyCode}
                         onAffiliateCopy={adminReady ? copyAffiliate : undefined}
+                        onQuickRestore={adminReady ? quickRestoreItem : undefined}
                         expanded={relatedOpen === item.id}
                         onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
                       />
@@ -2210,6 +2822,7 @@ export function App() {
                       onQuickBlock={setQuickBlock}
                       onCopyCode={copyCode}
                       onAffiliateCopy={adminReady ? copyAffiliate : undefined}
+                      onQuickRestore={adminReady ? quickRestoreItem : undefined}
                       expanded={relatedOpen === item.id}
                       relatedItems={relatedOpen === item.id ? relatedMap[item.id] : undefined}
                       onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
@@ -2236,7 +2849,7 @@ export function App() {
           )}
 
           {tab === "rebang" && (
-            <RebangPanel search={search} onNotify={notify} />
+            <RebangPanel search={search} onNotify={notify} canManage={adminReady} />
           )}
 
           {tab === "hot" && (
@@ -2370,6 +2983,11 @@ export function App() {
                 const data = (await res.json()) as { items: Item[] };
                 setBlockedPreview(data.items);
               }}
+              onTierChanged={() => {
+                refreshAll();
+                offlineAi.reload();
+              }}
+              onNotify={notify}
             />
           )}
 
@@ -2611,12 +3229,103 @@ export function App() {
                 ? t("已记入 AI 纠偏记忆，后台正在自动总结新偏好铁律…")
                 : payload.action === "confirm_ok"
                   ? t("已确认 AI 判定无误")
-                  : t("已纠偏并教给 AI，后续同类条目将自动遵循"),
+                  : payload.action === "override_reject"
+                    ? t("已误放拦截并教给 AI，可在「已拦截」Tab 中随时查看或放行")
+                    : payload.action === "override_keep"
+                      ? t("已误杀放行并恢复到列表（同时教给 AI）")
+                      : t("已纠偏并教给 AI，后续同类条目将自动遵循"),
             );
           } : undefined}
           onQuickBlock={setQuickBlock}
           onCopyCode={copyCode}
           onOpenAffiliateConfig={adminReady ? () => handleTab("affiliate") : undefined}
+          onUserTierSet={Boolean(me) || (!isPublicSite && adminReady) ? async (itemId, tier) => {
+            const res = await fetch(`/api/tier/items/${itemId}`, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ tier }),
+            });
+            const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+            if (!res.ok || !data.ok) {
+              notify(data.error ?? t("保存个人调级失败"));
+              return;
+            }
+            const fullRes = await fetch(`/api/items/${itemId}`);
+            if (fullRes.ok) {
+              const full = (await fullRes.json()) as Item;
+              setDetail((current) => (current?.id === itemId ? full : current));
+            }
+            refreshAll();
+            offlineAi.reload();
+            notify(t("已按你的选择锁定档位"));
+          } : undefined}
+          onUserTierClear={Boolean(me) || (!isPublicSite && adminReady) ? async (itemId) => {
+            const res = await fetch(`/api/tier/items/${itemId}`, { method: "DELETE" });
+            if (!res.ok) { notify(t("恢复默认失败")); return; }
+            const fullRes = await fetch(`/api/items/${itemId}`);
+            if (fullRes.ok) {
+              const full = (await fullRes.json()) as Item;
+              setDetail((current) => (current?.id === itemId ? full : current));
+            }
+            refreshAll();
+            offlineAi.reload();
+            notify(t("已恢复默认档位"));
+          } : undefined}
+          onSaveTierPref={Boolean(me) || (!isPublicSite && adminReady) ? async (payload) => {
+            const res = await fetch("/api/tier/preferences", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+            if (!res.ok || !data.ok) {
+              notify(data.error ?? t("保存个人偏好失败"));
+              return;
+            }
+            if (detail) {
+              const fullRes = await fetch(`/api/items/${detail.id}`);
+              if (fullRes.ok) {
+                const full = (await fullRes.json()) as Item;
+                setDetail((current) => (current?.id === detail.id ? full : current));
+              }
+            }
+            refreshAll();
+            offlineAi.reload();
+            notify(t("已保存同类自动归类规则，新老条目立即生效"));
+          } : undefined}
+          onAdminTierSet={adminReady ? async (itemId, tier) => {
+            const res = await fetch(`/api/admin/tier/items/${itemId}`, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ tier }),
+            });
+            const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+            if (!res.ok || !data.ok) {
+              notify(data.error ?? t("设置全站默认档位失败"));
+              return;
+            }
+            const fullRes = await fetch(`/api/items/${itemId}`);
+            if (fullRes.ok) {
+              const full = (await fullRes.json()) as Item;
+              setDetail((current) => (current?.id === itemId ? full : current));
+            }
+            refreshAll();
+            offlineAi.reload();
+            notify(t("已更新全站默认档位（不会覆盖用户已手动选择的分类）"));
+          } : undefined}
+          onAdminTierClear={adminReady ? async (itemId) => {
+            const res = await fetch(`/api/admin/tier/items/${itemId}`, { method: "DELETE" });
+            if (!res.ok) { notify(t("清除全站默认覆盖失败")); return; }
+            const fullRes = await fetch(`/api/items/${itemId}`);
+            if (fullRes.ok) {
+              const full = (await fullRes.json()) as Item;
+              setDetail((current) => (current?.id === itemId ? full : current));
+            }
+            refreshAll();
+            offlineAi.reload();
+            notify(t("已清除管理员单条默认覆盖"));
+          } : undefined}
+          onOpenTierPreferences={canConfigure ? () => handleTab("rules") : undefined}
         />
       )}
 
@@ -2625,7 +3334,6 @@ export function App() {
           item={quickBlock}
           sourceName={sourceName}
           onClose={() => setQuickBlock(null)}
-          onIgnoreOne={(id) => patch(id, { status: "ignored" })}
           onAddRule={quickBlockAdd}
         />
       )}

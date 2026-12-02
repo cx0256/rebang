@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bell, Eye, Plus, ShieldBan, Sparkles, Trash2 } from "lucide-react";
 import type { BlockPreset, BlockRule, Item, Source, Subscription } from "../types.ts";
 import { PageHeading } from "./PageHeading.tsx";
+import { TierPolicySection } from "./TierPolicySection.tsx";
 import { t } from "../lib/i18n.ts";
 
 export function RulesPanel({
@@ -21,6 +22,8 @@ export function RulesPanel({
   onLoadBlockedPreview,
   sourceName,
   allowRegex = true,
+  onTierChanged,
+  onNotify,
 }: {
   subscriptions: Subscription[];
   rules: BlockRule[];
@@ -38,6 +41,8 @@ export function RulesPanel({
   onLoadBlockedPreview: () => void;
   sourceName: (id: string) => string;
   allowRegex?: boolean;
+  onTierChanged?: () => void;
+  onNotify?: (msg: string) => void;
 }) {
   const [kw, setKw] = useState("");
   const [pattern, setPattern] = useState("");
@@ -287,6 +292,11 @@ export function RulesPanel({
         </div>
       </section>
     </div>
+      <TierPolicySection
+        isAdminScope={allowRegex}
+        onChanged={onTierChanged}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

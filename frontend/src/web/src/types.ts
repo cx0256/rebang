@@ -1,4 +1,7 @@
+import type { TierResolution } from "../../shared/tier-engine.ts";
+
 export type DealTier = "urgent" | "high" | "daily";
+export type { TierResolution };
 
 export type Item = {
   id: number;
@@ -11,7 +14,9 @@ export type Item = {
   category: string | null;
   kind?: string | null;
   ai_quality?: number | null;
+  ai_reviewed_at?: string | null;
   deal_tier?: DealTier | null;
+  tierResolution?: TierResolution | null;
   deal_platform?: string | null;
   deal_channel?: string | null;
   product_key?: string | null;
@@ -49,6 +54,7 @@ export type Item = {
     humanReviewed?: boolean;
     humanAction?: string;
     humanReason?: string;
+    humanReviewedAt?: string;
   } | null;
   first_seen_at: string;
   last_seen_at: string;

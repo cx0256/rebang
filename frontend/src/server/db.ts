@@ -681,6 +681,52 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_items_deal_platform ON items(deal_platform);
   CREATE INDEX IF NOT EXISTS idx_items_deal_channel ON items(deal_channel);
   `,
+
+  /* 5 级分层调级引擎：用户单条覆盖(P1) / 用户个人偏好(P2) / 管理员全站默认(P3) / 大数据群体共识(P4) */
+  `
+  CREATE TABLE IF NOT EXISTS user_tier_overrides (
+    user_id     INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,
+    tier        TEXT NOT NULL,
+    note        TEXT,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (user_id, item_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_tier_ov_item ON user_tier_overrides(item_id);
+  CREATE INDEX IF NOT EXISTS idx_user_tier_ov_user ON user_tier_overrides(user_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS user_tier_preferences (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    match_type  TEXT NOT NULL,
+    match_value TEXT NOT NULL,
+    target_tier TEXT NOT NULL,
+    priority    INTEGER NOT NULL DEFAULT 10,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    UNIQUE(user_id, match_type, match_value)
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_tier_pref_user ON user_tier_preferences(user_id, enabled, priority DESC);
+
+  CREATE TABLE IF NOT EXISTS admin_tier_overrides (
+    item_id     INTEGER PRIMARY KEY,
+    tier        TEXT NOT NULL,
+    note        TEXT,
+    updated_at  TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS crowd_tier_consensus (
+    target_key   TEXT PRIMARY KEY,
+    target_type  TEXT NOT NULL,
+    tier         TEXT NOT NULL,
+    vote_count   INTEGER NOT NULL DEFAULT 0,
+    confidence   REAL NOT NULL DEFAULT 0,
+    distribution TEXT NOT NULL DEFAULT '{}',
+    updated_at   TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_crowd_tier_type ON crowd_tier_consensus(target_type, vote_count DESC);
+  `,
 ];
 
 export function dbPath(): string {

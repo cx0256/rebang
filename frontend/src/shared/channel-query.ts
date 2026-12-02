@@ -19,6 +19,8 @@ export function applyChannelQuery(input: Record<string, string | undefined>): Re
     hidden: { status: "ignored" },
     // 待复核：AI 说是福利但没有任何可领取证据的条目，公开站按 status='active' 自动隐藏
     review: { status: "review" },
+    // 已拦截（仅管理员可见）：包含 AI 自动拦截与管理员手动「误放拦截」的全部条目
+    rejected: { rejectedOnly: "1", status: "all" },
     all: { hideRejected: "1" },
   };
   for (const [key, value] of Object.entries(defaults[q.preset ?? ""] ?? {})) {

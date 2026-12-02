@@ -184,12 +184,12 @@ export const FREEBIE_CATEGORY_KEYS: Category[] = [
 export const CHANNELS: { key: string; label: string; categories: Category[]; exclude?: Category[] }[] = [
   // 开源项目即使免费也归「开源」频道：真福利是「能领到的东西」，不是「能用的项目」。
   { key: "verified", label: "真福利", categories: FREEBIE_CATEGORY_KEYS, exclude: ["pan", "course", "offline", "lottery", "opensource"] },
-  { key: "free", label: "全部白嫖", categories: FREEBIE_CATEGORY_KEYS },
+  { key: "free", label: "全部白嫖", categories: FREEBIE_CATEGORY_KEYS, exclude: ["pan", "course", "offline"] },
   { key: "offline", label: "实物福利", categories: ["offline"] },
-  { key: "news", label: "重要新闻", categories: ["finance", "tech", "stock", "news", "security", "other"], exclude: ["pan", "course"] },
-  { key: "opensource", label: "开源", categories: ["ai", "dev", "opensource", "security", "cloud", "vps", "software", "tech", "design", "hardware", "edu", "other"], exclude: ["pan", "course"] },
-  { key: "deal", label: "好价", categories: ["vps", "carpool", "trade", "game", "software", "cloud", "domain", "ai", "media", "hardware", "goods", "design", "dev", "security", "edu", "other"], exclude: ["pan", "course"] },
-  { key: "info", label: "行业资讯", categories: ["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "other"], exclude: ["pan", "course"] },
+  { key: "news", label: "重要新闻", categories: ["finance", "tech", "stock", "news", "security", "other"], exclude: ["pan", "course", "offline"] },
+  { key: "opensource", label: "开源", categories: ["ai", "dev", "opensource", "security", "cloud", "vps", "software", "tech", "design", "hardware", "edu", "other"], exclude: ["pan", "course", "offline"] },
+  { key: "deal", label: "好价", categories: ["vps", "carpool", "trade", "game", "software", "cloud", "domain", "ai", "media", "hardware", "goods", "design", "dev", "security", "edu", "other"], exclude: ["pan", "course", "offline"] },
+  { key: "info", label: "行业资讯", categories: ["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "other"], exclude: ["pan", "course", "offline"] },
   { key: "pan", label: "网盘/网课", categories: ["pan", "course"] },
 ];
 

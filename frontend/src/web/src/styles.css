@@ -219,6 +219,8 @@ html[data-theme="dark"] {
 }
 .feed-controls select, .feed-controls button { min-height: 32px; }
 .feed-controls select { height: 32px; padding-top: 0; padding-bottom: 0; line-height: 30px; }
+.feed-controls .filter-popover-panel button { min-height: 28px; }
+.feed-controls .filter-chip button { min-height: 20px; }
 .resource-row .row-summary { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .resource-row .row-meta { font-size: 12px; }
 .resource-row[data-read="true"] .row-title { color: var(--color-ink-600); }
@@ -458,7 +460,7 @@ html[data-theme="dark"] {
 .admin-entry:hover { background: var(--color-surface-hover); }
 .resource-row { border-left-width: 0; }
 @media (max-width: 767px) { .feed-view-switch button[data-view="grid3"] { display: none; } }
-.filter-category .panel { max-width: calc(100vw - 32px); }
+.filter-category .panel, .filter-popover .panel { max-width: calc(100vw - 32px); }
 .site-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); inset: 0; margin: auto; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--color-ink-900); }
 .site-dialog::backdrop { background: rgb(17 19 24 / .35); }
 body:has(.site-dialog[open]) { overflow: hidden; }
@@ -468,6 +470,8 @@ body:has(.site-dialog[open]) { overflow: hidden; }
   .feed-view-switch button, .feed-rule-note summary, .feed-more > summary { min-height: 44px; }
   .feed-more > summary { width: 44px; height: 44px; }
   .workspace-rail button, .workspace-rail a, .channel-nav button, .feed-controls button, .feed-controls select, .scope-switch button, .scope-link, .notice-dismiss, .site-dialog button { min-height: 44px; }
+  .feed-controls .filter-popover-panel button { min-height: 32px; }
+  .feed-controls .filter-chip button { min-height: 24px; }
   .workspace-rail .mobile-toolbar button, .workspace-rail .mobile-toolbar a, .workspace-rail .mobile-toolbar summary { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-color: transparent; background: transparent; }
   .workspace-rail .mobile-toolbar summary { border: 1px solid transparent; }
   .workspace-rail .mobile-toolbar button:hover, .workspace-rail .mobile-toolbar a:hover, .workspace-rail .mobile-toolbar summary:hover { background: var(--color-canvas-subtle); }

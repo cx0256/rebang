@@ -12,7 +12,9 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Star,
   ThumbsDown,
@@ -24,6 +26,7 @@ import {
 import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, expiresLabel, extractBlockCandidates, timeAgo } from "../lib/sources.ts";
 import { DEAL_TIER_META } from "../../../shared/deal-tier.ts";
 import { formatDealChannelLabel, formatDealPlatformLabels } from "../../../shared/deal-facets.ts";
+import type { TierPrefMatchType } from "../../../shared/tier-engine.ts";
 import type { AffiliateConvertResponse } from "../../../shared/affiliate.ts";
 import type { AiFeedbackAction, DealTier, Item, ItemPriceComparison } from "../types.ts";
 import { ItemClassificationEditor, type ClassificationPatch } from "./ItemClassificationEditor.tsx";
@@ -173,13 +176,32 @@ function MetaSep({ className = "" }: { className?: string }) {
 }
 
 function AiQualityBadge({ item }: { item: Item }) {
-  if (item.ai?.keep === false) return null;
+  if (item.ai?.keep === false) {
+    const isHuman = item.ai.humanAction === "override_reject";
+    const reason = item.ai.humanReason || item.ai.reason || "";
+    return (
+      <span
+        className={
+          "inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.2 text-[10.5px] font-semibold " +
+          (isHuman
+            ? "border-alert-border bg-alert-subtle text-alert"
+            : "border-alert-border/60 bg-alert-subtle/60 text-alert")
+        }
+        title={reason ? `${isHuman ? "人工误放拦截" : "AI 自动拦截"}：${reason}` : (isHuman ? "人工误放拦截" : "AI 自动拦截")}
+      >
+        {isHuman ? "🚫 人工拦截" : "🤖 AI 拦截"}
+      </span>
+    );
+  }
   const q = item.ai?.quality ?? item.ai_quality;
+  const tr = item.tierResolution;
   const tier: DealTier | null =
+    tr?.effectiveTier ??
     item.deal_tier ??
     item.ai?.tier ??
     (typeof q === "number" ? (q >= 4 ? "high" : q >= 3 ? "daily" : null) : null);
   if (!tier) return null;
+  const isPersonal = tr?.source === "user_item" || tr?.source === "user_pref";
   const style =
     tier === "urgent"
       ? "bg-alert-subtle text-alert border-alert-border/80 font-semibold"
@@ -195,6 +217,7 @@ function AiQualityBadge({ item }: { item: Item }) {
   const meta = DEAL_TIER_META[tier];
   const tip = [
     `${meta.priority} ${meta.label}（${meta.pushHint}）`,
+    tr ? `裁决来源：${tr.sourceLabel}${tr.matchedRule ? ` [${tr.matchedRule}]` : ""}` : "",
     item.ai?.reason ? `AI 依据：${item.ai.reason}` : "",
   ]
     .filter(Boolean)
@@ -205,6 +228,7 @@ function AiQualityBadge({ item }: { item: Item }) {
       title={tip}
     >
       {label}
+      {isPersonal && <span className="ml-0.5 text-[9.5px] opacity-80">·自选</span>}
     </span>
   );
 }
@@ -245,6 +269,7 @@ export function CompactRow({
   expanded,
   onCopyCode,
   onAffiliateCopy,
+  onQuickRestore,
   showSummary = false,
 }: {
   item: Item;
@@ -255,6 +280,8 @@ export function CompactRow({
   onQuickBlock: (item: Item) => void;
   onCopyCode: (code: string) => void;
   onAffiliateCopy?: (item: Item) => void;
+  /** 仅管理员在「已拦截」视图可见：一键误杀放行 */
+  onQuickRestore?: (item: Item) => void;
   /** 合并组：展开/收起同福利的其他来源 */
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
@@ -264,6 +291,7 @@ export function CompactRow({
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
+  const isHumanRejected = aiRejected && item.ai?.humanAction === "override_reject";
   const showPrice = item.kind !== "news" && item.kind !== "info";
   const isUrgentDeal = !aiRejected && (item.deal_tier === "urgent" || item.ai?.tier === "urgent");
   const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || item.score >= 88);
@@ -280,11 +308,13 @@ export function CompactRow({
       className={
         "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 py-3 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-3 sm:pr-5 sm:pl-5 " +
         (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
-        (isUrgentDeal
-          ? "shadow-[inset_3px_0_0_0_var(--color-alert)] "
-          : topPick
-            ? "shadow-[inset_2px_0_0_0_var(--color-deal)] "
-            : "")
+        (aiRejected
+          ? "shadow-[inset_3px_0_0_0_var(--color-alert)] bg-alert-subtle/15 "
+          : isUrgentDeal
+            ? "shadow-[inset_3px_0_0_0_var(--color-alert)] "
+            : topPick
+              ? "shadow-[inset_2px_0_0_0_var(--color-deal)] "
+              : "")
       }
     >
       {/* 未读圆点 + 纯数字评分 */}
@@ -318,8 +348,8 @@ export function CompactRow({
             type="button"
             onClick={(event) => { event.stopPropagation(); onOpen(item); }}
             className={
-              "row-title text-left [overflow-wrap:anywhere] text-[14px] leading-snug font-medium text-ink-950 transition-colors group-hover:text-accent " +
-              (aiRejected ? "line-through decoration-ink-300 text-ink-500" : "")
+              "row-title text-left [overflow-wrap:anywhere] text-[14px] leading-snug font-medium transition-colors group-hover:text-accent " +
+              (aiRejected ? "text-ink-700" : "text-ink-950")
             }
           >
             {item.title}
@@ -392,12 +422,39 @@ export function CompactRow({
             <RelativeTime iso={item.published_at ?? item.first_seen_at} />
           </span>
         </div>
-        {showSummary && item.ai?.reason && (
+        {aiRejected ? (
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-relaxed text-ink-600">
+            <span className="inline-flex items-center gap-1 text-alert">
+              <ShieldAlert size={11} className="shrink-0" />
+              <span className="font-medium">
+                {isHumanRejected
+                  ? (item.ai?.humanReason ? `拦截理由：${item.ai.humanReason}` : "管理员手动误放拦截")
+                  : (item.ai?.reason ? `拦截原因：${item.ai.reason}` : "AI 判定低质 / 非目标福利")}
+              </span>
+            </span>
+            {isHumanRejected && item.ai?.reason && item.ai.reason !== item.ai.humanReason && (
+              <span className="truncate text-ink-400">· 原 AI：{item.ai.reason}</span>
+            )}
+            {item.ai?.model && (
+              <span className="rounded bg-ink-100 px-1.5 py-0.2 font-mono text-[10.5px] text-ink-500">
+                {item.ai.model}
+              </span>
+            )}
+            {typeof item.ai?.confidence === "number" && (
+              <span className="font-mono text-[10.5px] text-ink-400">信心 {item.ai.confidence}/5</span>
+            )}
+            {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+              <span className="text-[11px] text-ink-400">
+                · 拦截于 <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
+              </span>
+            )}
+          </div>
+        ) : showSummary && item.ai?.reason ? (
           <p title={item.ai.reason} className="row-summary mt-1 flex items-center gap-1 text-[12px] leading-relaxed text-ink-500">
             <Sparkles size={11} className="shrink-0 text-accent/80" />
             <span className="truncate">{item.ai.reason}</span>
           </p>
-        )}
+        ) : null}
       </div>
 
       {/* 右端：兑换码 & 快捷操作 & 相对时间 */}
@@ -411,6 +468,17 @@ export function CompactRow({
           ))}
         </div>
         <div className="row-actions ml-auto flex shrink-0 items-center gap-0.5 sm:ml-1">
+          {aiRejected && onQuickRestore && (
+            <button
+              type="button"
+              onClick={() => onQuickRestore(item)}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-deal-border bg-deal-subtle px-2 py-1 text-[11px] font-medium text-deal transition-opacity hover:opacity-90"
+              title={t("误杀放行并恢复到列表（同时教给 AI）")}
+            >
+              <ThumbsUp size={11} />
+              {t("放行")}
+            </button>
+          )}
           <span className="flex items-center gap-0.5 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
           {onAffiliateCopy && (
             <button
@@ -499,6 +567,7 @@ export function ItemCard({
   onQuickBlock,
   onCopyCode,
   onAffiliateCopy,
+  onQuickRestore,
   onToggleRelated,
   expanded,
   relatedItems,
@@ -510,6 +579,7 @@ export function ItemCard({
   onQuickBlock: (item: Item) => void;
   onCopyCode: (code: string) => void;
   onAffiliateCopy?: (item: Item) => void;
+  onQuickRestore?: (item: Item) => void;
   onToggleRelated?: (id: number) => void;
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
@@ -518,6 +588,7 @@ export function ItemCard({
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
+  const isHumanRejected = aiRejected && item.ai?.humanAction === "override_reject";
   const [imgBroken, setImgBroken] = useState(false);
   useEffect(() => {
     setImgBroken(false);
@@ -529,6 +600,7 @@ export function ItemCard({
       onClick={() => onOpen(item)}
       className={
         "panel group flex h-full cursor-pointer flex-col overflow-hidden transition-all hover:border-ink-300 hover:shadow-sm " +
+        (aiRejected ? "border-alert-border/60 bg-alert-subtle/10 " : "") +
         (item.read ? "opacity-65 hover:opacity-100" : "")
       }
     >
@@ -603,12 +675,35 @@ export function ItemCard({
 
         <h3
           className={
-            "line-clamp-2 text-[14px] leading-snug font-semibold text-ink-950 transition-colors group-hover:text-accent " +
-            (aiRejected ? "line-through decoration-ink-300 text-ink-500" : "")
+            "line-clamp-2 text-[14px] leading-snug font-semibold transition-colors group-hover:text-accent " +
+            (aiRejected ? "text-ink-700" : "text-ink-950")
           }
         >
           {item.title}
         </h3>
+
+        {aiRejected && (
+          <div className="mt-1.5 rounded-md border border-alert-border/40 bg-alert-subtle/40 px-2 py-1.5 text-[11.5px] leading-relaxed text-ink-700">
+            <div className="flex items-start gap-1 text-alert">
+              <ShieldAlert size={12} className="mt-0.5 shrink-0" />
+              <span className="line-clamp-2 font-medium">
+                {isHumanRejected
+                  ? (item.ai?.humanReason ? `拦截理由：${item.ai.humanReason}` : "管理员手动误放拦截")
+                  : (item.ai?.reason ? `拦截原因：${item.ai.reason}` : "AI 判定低质 / 非目标福利")}
+              </span>
+            </div>
+            {(item.ai?.model || item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-ink-500">
+                {item.ai?.model && <span className="font-mono">{item.ai.model}</span>}
+                {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+                  <span>
+                    · 拦截于 <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {item.summary && (
           <p className="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-ink-600">{item.summary}</p>
@@ -659,6 +754,17 @@ export function ItemCard({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
+            {aiRejected && onQuickRestore && (
+              <button
+                type="button"
+                onClick={() => onQuickRestore(item)}
+                className="mr-1 inline-flex items-center gap-1 rounded-md border border-deal-border bg-deal-subtle px-2 py-1 text-[11px] font-medium text-deal hover:opacity-90"
+                title={t("误杀放行并恢复到列表")}
+              >
+                <ThumbsUp size={11} />
+                {t("放行")}
+              </button>
+            )}
             {onAffiliateCopy && (
               <button
                 type="button"
@@ -759,6 +865,12 @@ export function ItemDetailDrawer({
   onClassificationSave,
   onAiFeedback,
   onOpenAffiliateConfig,
+  onUserTierSet,
+  onUserTierClear,
+  onSaveTierPref,
+  onAdminTierSet,
+  onAdminTierClear,
+  onOpenTierPreferences,
 }: {
   item: Item;
   sourceName: (id: string) => string;
@@ -784,12 +896,26 @@ export function ItemDetailDrawer({
     tier?: DealTier;
   }) => Promise<void>;
   onOpenAffiliateConfig?: () => void;
+  onUserTierSet?: (itemId: number, tier: DealTier) => Promise<void>;
+  onUserTierClear?: (itemId: number) => Promise<void>;
+  onSaveTierPref?: (payload: { matchType: TierPrefMatchType; matchValue: string; targetTier: DealTier }) => Promise<void>;
+  onAdminTierSet?: (itemId: number, tier: DealTier) => Promise<void>;
+  onAdminTierClear?: (itemId: number) => Promise<void>;
+  onOpenTierPreferences?: () => void;
 }) {
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const dialogRef = useRef<HTMLElement | null>(null);
+  const hasAdminTier = Boolean(onAdminTierSet);
   const [fbReason, setFbReason] = useState("");
   const [fbBusy, setFbBusy] = useState<AiFeedbackAction | null>(null);
+  const [tierBusy, setTierBusy] = useState(false);
+  // 管理员默认直接选中「全站」，普通用户固定「仅自己」
+  const [tierTargetScope, setTierTargetScope] = useState<"mine" | "site">(() => (hasAdminTier ? "site" : "mine"));
+  const [prefOpen, setPrefOpen] = useState(false);
+  const [prefType, setPrefType] = useState<TierPrefMatchType>("keyword");
+  const [prefValue, setPrefValue] = useState("");
+  const [prefTier, setPrefTier] = useState<DealTier>("high");
   const [priceCmp, setPriceCmp] = useState<ItemPriceComparison | null>(null);
   const [priceBusyId, setPriceBusyId] = useState<number | null>(null);
   const [affLoading, setAffLoading] = useState(false);
@@ -826,6 +952,21 @@ export function ItemDetailDrawer({
   useEffect(() => {
     setFbReason("");
     setFbBusy(null);
+    setTierBusy(false);
+    setTierTargetScope(hasAdminTier ? "site" : "mine");
+    setPrefOpen(false);
+    const candidates = extractBlockCandidates(item.title);
+    if (item.product_key) {
+      setPrefType("product_key");
+      setPrefValue(item.product_key);
+    } else if (candidates[0]) {
+      setPrefType("keyword");
+      setPrefValue(candidates[0]);
+    } else {
+      setPrefType("keyword");
+      setPrefValue("");
+    }
+    setPrefTier((item.tierResolution?.effectiveTier ?? item.deal_tier ?? "high") as DealTier);
     setPriceCmp(null);
     setAffResult(null);
     setAffError(null);
@@ -842,7 +983,7 @@ export function ItemDetailDrawer({
     return () => {
       alive = false;
     };
-  }, [item.id]);
+  }, [item.id, hasAdminTier]);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const overflow = document.body.style.overflow;
@@ -948,7 +1089,6 @@ export function ItemDetailDrawer({
           </div>
 
           <h2 className="text-[17px] leading-snug font-semibold text-ink-950">{item.title}</h2>
-          {onClassificationSave && item.manualClassification !== undefined && !loading && !error && <ItemClassificationEditor key={item.id} item={item} onSave={onClassificationSave} />}
 
           {item.ai?.reason && (
             <div
@@ -995,114 +1135,505 @@ export function ItemDetailDrawer({
             </div>
           )}
 
-          {onAiFeedback && !loading && !error && (
-            <div className="space-y-2 rounded-lg border border-ink-200 bg-surface-hover p-3 text-[12px]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-ink-900">{t("顺手纠偏 · 教给 AI 自我学习")}</span>
-                <span className="text-[11px] text-ink-500">{t("普通「关闭」不污染记忆，此处纠偏跨模型永久生效")}</span>
-              </div>
-              <input
-                value={fbReason}
-                onChange={(e) => setFbReason(e.target.value)}
-                placeholder={t("可选：一句话说明理由（如「凑单无低价不算好价」），直接点按钮也可提交")}
-                className="w-full rounded-md border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-900 outline-none focus:border-brand"
-              />
-              <div className="flex flex-wrap items-center gap-2">
-                {item.ai?.keep !== false ? (
-                  <button
-                    type="button"
-                    disabled={fbBusy !== null}
-                    onClick={async () => {
-                      setFbBusy("override_reject");
-                      try {
-                        await onAiFeedback({ itemId: item.id, action: "override_reject", reason: fbReason.trim() || undefined });
-                        setFbReason("");
-                      } finally {
-                        setFbBusy(null);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-alert-border bg-alert-subtle px-2.5 py-1 text-[12px] font-medium text-alert hover:opacity-90 disabled:opacity-50"
-                  >
-                    <ThumbsDown size={12} />
-                    {fbBusy === "override_reject" ? t("记录中…") : t("误放 → 拦截并学习")}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={fbBusy !== null}
-                    onClick={async () => {
-                      setFbBusy("override_keep");
-                      try {
-                        await onAiFeedback({ itemId: item.id, action: "override_keep", reason: fbReason.trim() || undefined });
-                        setFbReason("");
-                      } finally {
-                        setFbBusy(null);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-deal-border bg-deal-subtle px-2.5 py-1 text-[12px] font-medium text-deal hover:opacity-90 disabled:opacity-50"
-                  >
-                    <ThumbsUp size={12} />
-                    {fbBusy === "override_keep" ? t("记录中…") : t("误杀 → 放行并学习")}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={fbBusy !== null}
-                  onClick={async () => {
-                    setFbBusy("confirm_ok");
-                    try {
-                      await onAiFeedback({ itemId: item.id, action: "confirm_ok", reason: fbReason.trim() || undefined });
-                      setFbReason("");
-                    } finally {
-                      setFbBusy(null);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50"
-                >
-                  <Check size={12} />
-                  {fbBusy === "confirm_ok" ? t("确认中…") : t("AI 判得对")}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 border-t border-ink-200/70 pt-2">
-                <span className="text-[11px] text-ink-500">{t("快捷调级（并教给 AI）：")}</span>
-                {(
-                  [
-                    { key: "urgent" as const, label: "🚨 紧急神车", cls: "border-alert-border/70 text-alert hover:bg-alert-subtle" },
-                    { key: "high" as const, label: "🔥 高价值", cls: "border-deal-border/70 text-deal hover:bg-deal-subtle" },
-                    { key: "daily" as const, label: "💙 日常羊毛", cls: "border-ink-200 text-ink-700 hover:bg-ink-100" },
-                  ] as const
-                ).map((opt) => {
-                  const activeTier = (item.deal_tier ?? item.ai?.tier) === opt.key && item.ai?.keep !== false;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      disabled={fbBusy !== null}
-                      onClick={async () => {
-                        setFbBusy("override_meta");
-                        try {
-                          await onAiFeedback({
-                            itemId: item.id,
-                            action: "override_meta",
-                            tier: opt.key,
-                            reason: fbReason.trim() || undefined,
-                          });
-                          setFbReason("");
-                        } finally {
-                          setFbBusy(null);
+          {/* 极简档位卡片：管理员默认「全站」且可选「误放拦截」；普通用户仅见 3 个正常档位 */}
+          {!loading && !error && (onUserTierSet || onAdminTierSet) && (() => {
+            const tr = item.tierResolution;
+            const rejectedByAdmission = item.ai?.keep === false || item.kind === "noise";
+            const isHumanRejected = rejectedByAdmission && item.ai?.humanAction === "override_reject";
+            const effTier = tr?.effectiveTier ?? item.deal_tier ?? item.ai?.tier ?? null;
+            const isAdminControls = Boolean(onAdminTierSet);
+            const siteMode = Boolean(onAdminTierSet && (rejectedByAdmission || tierTargetScope === "site" || !onUserTierSet));
+            const activeTier = rejectedByAdmission
+              ? null
+              : siteMode
+                ? (tr?.adminOverrideTier ?? tr?.defaultTier ?? effTier)
+                : effTier;
+            const canIntercept = Boolean(isAdminControls && onAiFeedback && (siteMode || rejectedByAdmission));
+            const tierOpts = [
+              { key: "urgent" as const, label: "🚨 紧急神车", cls: "border-alert-border/70 text-alert hover:bg-alert-subtle" },
+              { key: "high" as const, label: "🔥 高价值", cls: "border-deal-border/70 text-deal hover:bg-deal-subtle" },
+              { key: "daily" as const, label: "💙 日常羊毛", cls: "border-ink-200 text-ink-700 hover:bg-ink-100" },
+            ] as const;
+            const firstPlatform = (item.deal_platform ?? "").split(",")[0]?.trim();
+            const kwCandidates = extractBlockCandidates(item.title).slice(0, 4);
+            const hintText = rejectedByAdmission
+              ? ""
+              : siteMode
+                ? t("正在修改全站默认，不会覆盖用户已选")
+                : tr?.divergedFromDefault && tr.defaultTier
+                  ? t("默认是「{def}」，当前按你的选择显示", {
+                      def: DEAL_TIER_META[tr.defaultTier].shortLabel,
+                    })
+                  : tr?.matchedRule
+                    ? t("已自动套用规则：{rule}", { rule: tr.matchedRule })
+                    : "";
+
+            return (
+              <div
+                className={
+                  "space-y-2 rounded-lg border p-3 text-[12px] " +
+                  (rejectedByAdmission
+                    ? "border-alert-border/60 bg-alert-subtle/20"
+                    : "border-ink-200 bg-surface-hover")
+                }
+              >
+                {/* 顶行：档位 + 简洁状态 + 右侧（管理员默认切「全站」/ 普通用户展开同类归类） */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-medium text-ink-900">
+                    <SlidersHorizontal size={13} className="text-accent" />
+                    <span>{t("档位")}</span>
+                    {rejectedByAdmission ? (
+                      <span className="rounded border border-alert-border/70 bg-alert-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-alert">
+                        {isHumanRejected ? t("🚫 人工误放拦截") : t("🤖 AI 自动拦截")}
+                      </span>
+                    ) : tr ? (
+                      <span
+                        className={
+                          "rounded px-1.5 py-0.5 text-[10.5px] font-medium " +
+                          (tr.source === "user_item" || tr.source === "user_pref"
+                            ? "bg-brand-subtle text-accent"
+                            : "bg-surface text-ink-500")
                         }
-                      }}
-                      className={
-                        "inline-flex items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 " +
-                        (activeTier ? "bg-brand-subtle border-brand-border text-accent" : "bg-surface " + opt.cls)
-                      }
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+                        title={tr.matchedRule ? t("命中规则：{rule}", { rule: tr.matchedRule }) : undefined}
+                      >
+                        {tr.sourceLabel}
+                      </span>
+                    ) : null}
+                    {!rejectedByAdmission && tr?.crowdSummary && tr.crowdSummary.votes >= 2 && (
+                      <span className="font-mono text-[10.5px] text-ink-400">
+                        {tr.crowdSummary.votes}人投过
+                      </span>
+                    )}
+                  </div>
+
+                  {!rejectedByAdmission && (
+                    <div className="flex items-center gap-2">
+                      {!siteMode && onSaveTierPref && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!prefOpen && effTier) setPrefTier(effTier);
+                            setPrefOpen((v) => !v);
+                          }}
+                          className="text-[11px] text-ink-500 hover:text-accent hover:underline"
+                        >
+                          {prefOpen ? t("收起") : t("同类自动归类 ▾")}
+                        </button>
+                      )}
+                      {onAdminTierSet && onUserTierSet && (
+                        <div
+                          className="inline-flex rounded-md border border-ink-200 bg-surface p-0.5 text-[11px]"
+                          title={t("「全站」修改全站默认值（不覆盖用户已选）；「仅自己」只改你自己的分类")}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTierTargetScope("site");
+                              setPrefOpen(false);
+                            }}
+                            className={
+                              "rounded px-1.5 py-0.5 font-medium transition-colors " +
+                              (siteMode ? "bg-code-subtle text-code" : "text-ink-500 hover:text-ink-800")
+                            }
+                          >
+                            {t("全站")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTierTargetScope("mine")}
+                            className={
+                              "rounded px-1.5 py-0.5 font-medium transition-colors " +
+                              (!siteMode ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-800")
+                            }
+                          >
+                            {t("仅自己")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {rejectedByAdmission && !isAdminControls ? (
+                  <p className="text-[11.5px] text-ink-500">
+                    {t("该条目未通过全站质检。")}
+                  </p>
+                ) : (
+                  <>
+                    {/* 唯一一排档位按钮（管理员在全站模式下额外展示「误放拦截」） */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {tierOpts.map((opt) => {
+                        const active = !rejectedByAdmission && activeTier === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            disabled={
+                              tierBusy ||
+                              (rejectedByAdmission
+                                ? !onAiFeedback
+                                : (!siteMode && !onUserTierSet) || (siteMode && !onAdminTierSet))
+                            }
+                            onClick={async () => {
+                              setTierBusy(true);
+                              try {
+                                if (rejectedByAdmission && onAiFeedback) {
+                                  await onAiFeedback({
+                                    itemId: item.id,
+                                    action: "override_keep",
+                                    tier: opt.key,
+                                    reason: fbReason.trim() || undefined,
+                                  });
+                                  setFbReason("");
+                                } else if (siteMode && onAdminTierSet) {
+                                  await onAdminTierSet(item.id, opt.key);
+                                } else if (onUserTierSet) {
+                                  setPrefTier(opt.key);
+                                  await onUserTierSet(item.id, opt.key);
+                                }
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            title={rejectedByAdmission ? t("点击直接误杀放行并归入「{tier}」", { tier: opt.label }) : undefined}
+                            className={
+                              "inline-flex items-center whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-50 " +
+                              (active
+                                ? siteMode
+                                  ? "border-code-border bg-code-subtle text-code"
+                                  : "border-brand-border bg-accent-solid text-on-solid"
+                                : "bg-surface " + opt.cls)
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+
+                      {canIntercept && (
+                        <>
+                          <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-ink-200" />
+                          <button
+                            type="button"
+                            disabled={tierBusy || rejectedByAdmission}
+                            onClick={async () => {
+                              if (!onAiFeedback || rejectedByAdmission) return;
+                              setTierBusy(true);
+                              try {
+                                await onAiFeedback({
+                                  itemId: item.id,
+                                  action: "override_reject",
+                                  reason: fbReason.trim() || undefined,
+                                });
+                                setFbReason("");
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            title={
+                              rejectedByAdmission
+                                ? t("当前已拦截；点击左侧任意档位可直接放行")
+                                : t("仅管理员：全站拦截此误放条目并教给 AI，移入「已拦截」Tab")
+                            }
+                            className={
+                              "inline-flex items-center whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors " +
+                              (rejectedByAdmission
+                                ? "border-alert bg-alert-solid text-on-solid"
+                                : "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle disabled:opacity-50")
+                            }
+                          >
+                            {rejectedByAdmission ? t("🚫 已拦截") : t("🚫 误放拦截")}
+                          </button>
+                        </>
+                      )}
+
+                      {!rejectedByAdmission && !siteMode && tr?.userOverrideTier && onUserTierClear && (
+                        <button
+                          type="button"
+                          disabled={tierBusy}
+                          onClick={async () => {
+                            setTierBusy(true);
+                            try {
+                              await onUserTierClear(item.id);
+                            } finally {
+                              setTierBusy(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-ink-100 hover:text-ink-800"
+                          title={t("撤销你的手动选择，恢复跟随默认")}
+                        >
+                          <RotateCcw size={11} />
+                          {t("恢复默认")}
+                        </button>
+                      )}
+                      {!rejectedByAdmission && siteMode && tr?.adminOverrideTier && onAdminTierClear && (
+                        <button
+                          type="button"
+                          disabled={tierBusy}
+                          onClick={async () => {
+                            setTierBusy(true);
+                            try {
+                              await onAdminTierClear(item.id);
+                            } finally {
+                              setTierBusy(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-ink-100 hover:text-ink-800"
+                        >
+                          <RotateCcw size={11} />
+                          {t("撤销全站定调")}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 已拦截态：直接展示拦截依据与一键放行指引 */}
+                    {rejectedByAdmission && (
+                      <div className="space-y-1 text-[11.5px] text-ink-600">
+                        <div>
+                          <span className="font-medium text-alert">
+                            {isHumanRejected ? t("拦截理由：") : t("AI 拦截原因：")}
+                          </span>
+                          <span>
+                            {(isHumanRejected ? item.ai?.humanReason : item.ai?.reason) ||
+                              item.ai?.reason ||
+                              t("判定为低质 / 非目标福利")}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-500">
+                          {item.ai?.model && <span className="font-mono">{item.ai.model}</span>}
+                          {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+                            <span>
+                              {t("拦截时间：")}
+                              <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
+                            </span>
+                          )}
+                          <span>· {t("点击上方任意档位即可直接放行并教给 AI")}</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 仅在需要提示时才展示这一行（默认态不占空间） */}
+                    {hintText && (
+                      <div className="text-[11px] text-ink-500">{hintText}</div>
+                    )}
+
+                    {/* 按需展开：把同类商品存为自动归类规则 */}
+                    {!rejectedByAdmission && !siteMode && prefOpen && onSaveTierPref && (
+                      <div className="space-y-2 rounded-md border border-ink-200 bg-surface p-2.5 text-[11.5px]">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-ink-500">{t("同类条件：")}</span>
+                            {item.product_key && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrefType("product_key");
+                                  setPrefValue(item.product_key!);
+                                }}
+                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                              >
+                                {t("同款商品")}
+                              </button>
+                            )}
+                            {firstPlatform && firstPlatform !== "other" && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrefType("platform");
+                                  setPrefValue(firstPlatform);
+                                }}
+                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                              >
+                                {formatDealPlatformLabels(firstPlatform)[0] ?? firstPlatform}
+                              </button>
+                            )}
+                            {item.deal_channel && item.deal_channel !== "other" && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPrefType("channel");
+                                  setPrefValue(item.deal_channel!);
+                                }}
+                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                              >
+                                {formatDealChannelLabel(item.deal_channel) ?? item.deal_channel}
+                              </button>
+                            )}
+                            {kwCandidates.map((kw) => (
+                              <button
+                                key={kw}
+                                type="button"
+                                onClick={() => {
+                                  setPrefType("keyword");
+                                  setPrefValue(kw);
+                                }}
+                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                              >
+                                {kw}
+                              </button>
+                            ))}
+                          </div>
+                          {onOpenTierPreferences && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenTierPreferences();
+                              }}
+                              className="text-[11px] text-accent hover:underline"
+                            >
+                              {t("管理全部 →")}
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <input
+                            value={prefValue}
+                            onChange={(e) => setPrefValue(e.target.value)}
+                            placeholder={t("关键词，如：大闸蟹、猫粮")}
+                            className="col-span-6 h-7 rounded border border-ink-200 bg-surface px-2 text-[11.5px] text-ink-900 outline-none focus:border-accent"
+                          />
+                          <select
+                            value={prefTier}
+                            onChange={(e) => setPrefTier(e.target.value as DealTier)}
+                            className="col-span-3 h-7 rounded border border-ink-200 bg-surface px-1.5 text-[11px] text-ink-900"
+                          >
+                            <option value="urgent">🚨 神车</option>
+                            <option value="high">🔥 高价</option>
+                            <option value="daily">💙 日常</option>
+                          </select>
+                          <button
+                            type="button"
+                            disabled={tierBusy || !prefValue.trim()}
+                            onClick={async () => {
+                              setTierBusy(true);
+                              try {
+                                await onSaveTierPref({
+                                  matchType: prefType,
+                                  matchValue: prefValue.trim(),
+                                  targetTier: prefTier,
+                                });
+                                setPrefOpen(false);
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            className="col-span-3 h-7 rounded bg-solid text-[11px] font-medium text-on-solid hover:opacity-90 disabled:opacity-40"
+                          >
+                            {t("保存")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
-            </div>
+            );
+          })()}
+
+          {/* M1 · 管理员全站内容质检与 AI 纠偏（附理由纠偏、AI 确认与频道分类锁定，仅管理员可见） */}
+          {(onAiFeedback || onClassificationSave) && !loading && !error && (
+            <details
+              className="rounded-lg border border-ink-200 bg-surface-hover p-3 text-[12px]"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-ink-900">
+                <span className="flex items-center gap-1.5">
+                  <ShieldAlert size={13} className="text-accent" />
+                  {t("管理员质检与 AI 纠偏（全站准入 / 频道分类）")}
+                  {item.manualClassification && (
+                    <span className="rounded bg-brand-subtle px-1.5 py-0.5 text-[10.5px] text-accent">
+                      {t("分类已锁")}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[11px] font-normal text-ink-500">{t("仅管真假福利与频道，不干涉个人偏好")}</span>
+              </summary>
+
+              <div className="mt-3 space-y-3 border-t border-ink-200/70 pt-3">
+                {onAiFeedback && (
+                  <div className="space-y-2">
+                    <input
+                      value={fbReason}
+                      onChange={(e) => setFbReason(e.target.value)}
+                      placeholder={t("可选：一句话教给 AI（如「虚假返现广告」「纯水帖非福利」）")}
+                      className="w-full rounded-md border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-900 outline-none focus:border-brand"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {item.ai?.keep !== false ? (
+                        <button
+                          type="button"
+                          disabled={fbBusy !== null}
+                          onClick={async () => {
+                            setFbBusy("override_reject");
+                            try {
+                              await onAiFeedback({
+                                itemId: item.id,
+                                action: "override_reject",
+                                reason: fbReason.trim() || undefined,
+                              });
+                              setFbReason("");
+                            } finally {
+                              setFbBusy(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-alert-border bg-alert-subtle px-2.5 py-1 text-[12px] font-medium text-alert hover:opacity-90 disabled:opacity-50"
+                        >
+                          <ThumbsDown size={12} />
+                          {fbBusy === "override_reject" ? t("记录中…") : t("误放 → 全站拦截并学习")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={fbBusy !== null}
+                          onClick={async () => {
+                            setFbBusy("override_keep");
+                            try {
+                              await onAiFeedback({
+                                itemId: item.id,
+                                action: "override_keep",
+                                reason: fbReason.trim() || undefined,
+                              });
+                              setFbReason("");
+                            } finally {
+                              setFbBusy(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-deal-border bg-deal-subtle px-2.5 py-1 text-[12px] font-medium text-deal hover:opacity-90 disabled:opacity-50"
+                        >
+                          <ThumbsUp size={12} />
+                          {fbBusy === "override_keep" ? t("记录中…") : t("误杀 → 全站放行并学习")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={fbBusy !== null}
+                        onClick={async () => {
+                          setFbBusy("confirm_ok");
+                          try {
+                            await onAiFeedback({
+                              itemId: item.id,
+                              action: "confirm_ok",
+                              reason: fbReason.trim() || undefined,
+                            });
+                            setFbReason("");
+                          } finally {
+                            setFbBusy(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50"
+                      >
+                        <Check size={12} />
+                        {fbBusy === "confirm_ok" ? t("确认中…") : t("AI 判得对")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {onClassificationSave && item.manualClassification !== undefined && (
+                  <ItemClassificationEditor key={item.id} item={item} onSave={onClassificationSave} />
+                )}
+              </div>
+            </details>
           )}
 
           {priceCmp?.tracked && (
@@ -1501,18 +2032,16 @@ export function ItemDetailDrawer({
   );
 }
 
-/** 快捷屏蔽弹窗 */
+/** 快捷屏蔽弹窗（纯关键词硬屏蔽，不污染 AI 学习，单条隐藏由详情底部「关闭」负责） */
 export function QuickBlockModal({
   item,
   sourceName,
   onClose,
-  onIgnoreOne,
   onAddRule,
 }: {
   item: Item;
   sourceName: (id: string) => string;
   onClose: () => void;
-  onIgnoreOne: (id: number) => void;
   onAddRule: (pattern: string, scope: string) => Promise<void>;
 }) {
   const candidates = extractBlockCandidates(item.title);
@@ -1531,13 +2060,16 @@ export function QuickBlockModal({
       >
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-[14px] font-semibold text-ink-950">
-            <ShieldAlert size={16} className="text-alert" /> {t("屏蔽处理")}
+            <ShieldAlert size={16} className="text-alert" /> {t("关键词硬屏蔽规则")}
           </div>
           <button type="button" onClick={onClose} className="rounded-lg p-1 text-ink-500 hover:bg-ink-100">
             <X size={15} />
           </button>
         </div>
 
+        <p className="mb-1.5 text-[11.5px] text-ink-500">
+          {t("硬过滤防火墙：仅按关键词屏蔽匹配内容，绝不污染 AI 纠偏记忆；若只想隐藏单条请直接点详情底部「关闭」。")}
+        </p>
         <p className="mb-3 line-clamp-2 rounded-lg border border-ink-200 bg-surface-hover p-2.5 text-[13px] text-ink-700">
           {item.title}
         </p>
@@ -1597,16 +2129,13 @@ export function QuickBlockModal({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 pb-[env(safe-area-inset-bottom)]">
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2 pb-[env(safe-area-inset-bottom)]">
             <button
               type="button"
-              onClick={() => {
-                onIgnoreOne(item.id);
-                onClose();
-              }}
+              onClick={onClose}
               className="rounded-lg border border-ink-200 px-3 py-2 text-[12px] text-ink-600 hover:bg-ink-100"
             >
-              {t("仅隐藏这一条")}
+              {t("取消")}
             </button>
             <button
               type="button"

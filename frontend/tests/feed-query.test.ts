@@ -101,3 +101,25 @@ for (const [range, expected] of [["auto", ["ui-recent"]], ["30d", ["ui-recent", 
     assert.deepEqual(body.items.map((item) => item.external_id).sort(), [...expected].sort());
   });
 }
+
+test("offline items (e.g. xianbao-fun) stay isolated in 实物福利 and do not leak into deal/info/news/opensource/verified", async () => {
+  const db = await import("../src/server/db.ts");
+  const { ingestItems } = await import("../src/server/collectors/index.ts");
+  for (const kind of ["deal", "info", "news", "opensource", "freebie"] as const) {
+    const extId = `xb-isolate-${kind}`;
+    ingestItems("xianbao-fun", [{ externalId: extId, title: `线报酷测试 ${kind} 实物商品 9.9元`, summary: "实物福利测试", url: `https://new.xianbao.fun/test/${extId}` }]);
+    db.run("UPDATE items SET kind=?, category='offline', obtain='paid', ai_keep=1, score=90, published_at=? WHERE external_id=?", kind, new Date(now).toISOString(), extId);
+  }
+  const offlineRes = await app.request("/api/items?" + buildFeedQuery(state({ preset: "offline" }), now));
+  assert.equal(offlineRes.status, 200);
+  const offlineIds = ((await offlineRes.json()) as { items: { external_id: string }[] }).items.map((i) => i.external_id);
+  assert.ok(offlineIds.includes("xb-isolate-deal"));
+  assert.ok(offlineIds.includes("xb-isolate-info"));
+
+  for (const preset of ["verified", "deal", "info", "news", "opensource", "pan"] as const) {
+    const res = await app.request("/api/items?" + buildFeedQuery(state({ preset }), now));
+    assert.equal(res.status, 200);
+    const items = ((await res.json()) as { items: { external_id: string; category: string }[] }).items;
+    assert.equal(items.some((i) => i.category === "offline" || i.external_id.startsWith("xb-isolate-")), false, `offline item leaked into preset=${preset}`);
+  }
+});
