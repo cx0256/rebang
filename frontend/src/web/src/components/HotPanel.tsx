@@ -133,7 +133,7 @@ export function HotPanel({
       )}
 
       {report && (
-        <div key={`${report.windowHours}-${report.scope}`} className="list-enter space-y-4">
+        <div className={"space-y-4 transition-opacity duration-150 " + (loading ? "opacity-65" : "opacity-100")}>
           <div className="panel grid grid-cols-2 gap-3 p-4 sm:grid-cols-4">
             {[
               {

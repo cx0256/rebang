@@ -82,7 +82,18 @@ import {
   runAiDedupBackfill,
 } from "./ai-admin.ts";
 import { shouldReview } from "./enrich/ai.ts";
-import { deleteAiModelProfile, runLearnedDigestDistillation, switchAiModelProfile, upsertAiModelProfile } from "./enrich/ai-settings.ts";
+import {
+  clearAiModelProfileError,
+  clearLastAiFailover,
+  deleteAiModelProfile,
+  getLastAiFailover,
+  renameAiModelProfile,
+  runLearnedDigestDistillation,
+  setAiModelAutoFallback,
+  switchAiModelProfile,
+  toPublicProfiles,
+  upsertAiModelProfile,
+} from "./enrich/ai-settings.ts";
 import { offlineAiStats, reviewOfflineWithAi } from "./enrich/ai-queue.ts";
 import {
   clearActiveLearnedDigest,
@@ -1708,7 +1719,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/ai/live", (c) => {
-    return c.json({ stats: aiStats() });
+    const aiS = getAiSettings();
+    return c.json({
+      stats: aiStats(),
+      activeProfileId: aiS.activeProfileId,
+      model: aiS.model,
+      autoFallbackOnError: Boolean(aiS.autoFallbackOnError),
+      lastFailover: getLastAiFailover(),
+      profiles: toPublicProfiles(aiS.profiles),
+    });
+  });
+
+  app.post("/api/ai/failover/dismiss", (c) => {
+    clearLastAiFailover();
+    return c.json({ ok: true });
   });
   app.patch("/api/ai", async (c) => {
     const body = (await c.req.json().catch(() => null)) as (Partial<AiSettings> & { reviewBeforePush?: boolean }) | null;
@@ -1748,6 +1772,47 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (!body) return c.json({ ok: false, error: "无效的模型配置" }, 400);
     const res = upsertAiModelProfile(body as Parameters<typeof upsertAiModelProfile>[0]);
     if (!res.ok) return c.json(res, 400);
+    return c.json({
+      ...res,
+      stats: aiStats(),
+      offlineStats: offlineAiStats(),
+    });
+  });
+
+  app.patch("/api/ai/models/:id/name", async (c) => {
+    const id = decodeURIComponent(c.req.param("id"));
+    const body = (await c.req.json().catch(() => null)) as { name?: unknown } | null;
+    if (typeof body?.name !== "string" || !body.name.trim()) {
+      return c.json({ ok: false, error: "模型显示名称不能为空" }, 400);
+    }
+    const res = renameAiModelProfile(id, body.name);
+    if (!res.ok) return c.json(res, res.error?.includes("未找到") ? 404 : 400);
+    return c.json({
+      ...res,
+      stats: aiStats(),
+      offlineStats: offlineAiStats(),
+    });
+  });
+
+  app.patch("/api/ai/models/:id/auto-fallback", async (c) => {
+    const id = decodeURIComponent(c.req.param("id"));
+    const body = (await c.req.json().catch(() => null)) as { autoFallbackOnError?: unknown } | null;
+    if (typeof body?.autoFallbackOnError !== "boolean") {
+      return c.json({ ok: false, error: "autoFallbackOnError 必须是布尔值" }, 400);
+    }
+    const res = setAiModelAutoFallback(id, body.autoFallbackOnError);
+    if (!res.ok) return c.json(res, 404);
+    return c.json({
+      ...res,
+      stats: aiStats(),
+      offlineStats: offlineAiStats(),
+    });
+  });
+
+  app.post("/api/ai/models/:id/clear-error", (c) => {
+    const id = decodeURIComponent(c.req.param("id"));
+    const res = clearAiModelProfileError(id);
+    if (!res.ok) return c.json(res, 404);
     return c.json({
       ...res,
       stats: aiStats(),
@@ -1872,8 +1937,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.post("/api/ai/learning/distill", async (c) => {
     const res = await runLearnedDigestDistillation();
-    if (!res.ok) return c.json(res, 400);
-    return c.json({ ...res, overview: getLearningOverview(14) });
+    const extra = res.failover?.switched ? { settings: publicAiSettings() } : {};
+    if (!res.ok) return c.json({ ...res, overview: getLearningOverview(14), ...extra }, 400);
+    return c.json({ ...res, overview: getLearningOverview(14), ...extra });
   });
 
   app.patch("/api/ai/learning/digest", async (c) => {

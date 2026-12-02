@@ -1,5 +1,5 @@
-import { getAiSettings, reviewItems, toPublicProfiles, type AiVerdict } from "./ai-settings.ts";
-import type { PublicAiModelProfile } from "../../shared/ai-models.ts";
+import { getAiSettings, getLastAiFailover, reviewItems, toPublicProfiles, type AiVerdict } from "./ai-settings.ts";
+import type { AiFailoverNotice, PublicAiModelProfile } from "../../shared/ai-models.ts";
 import { normalizeAiTags } from "./ai-settings.ts";
 import { dedupeKeptItemsWithAi } from "./ai-dedup.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./index.ts";
@@ -324,7 +324,10 @@ codes: parseCodes(cur.codes),
 }
 
 /** 推送前同步审核：把本轮待推送新条目先送模型判定并写库，返回各 itemId 的最新结论。 */
-export async function reviewFreshNow(items: AiQueueJob[]): Promise<Map<number, AppliedVerdict>> {
+export async function reviewFreshNow(
+  items: AiQueueJob[],
+  outMeta?: { error?: string; failover?: AiFailoverNotice | null },
+): Promise<Map<number, AppliedVerdict>> {
   const out = new Map<number, AppliedVerdict>();
   if (!items.length) return out;
   const s = getAiSettings();
@@ -347,8 +350,12 @@ export async function reviewFreshNow(items: AiQueueJob[]): Promise<Map<number, A
     totalBatches: Math.ceil(items.length / s.batchSize),
   });
   let batchErr: string | undefined;
+  let failoverNotice: AiFailoverNotice | null = null;
   try {
     const map = await reviewItems(raws, { ...s, maxItems: Math.max(s.maxItems, items.length) }, {
+      onFailover: (notice) => {
+        failoverNotice = notice;
+      },
       onBatch: (ev) => {
         if (ev.error) batchErr = ev.error;
         let kept = 0;
@@ -379,16 +386,23 @@ export async function reviewFreshNow(items: AiQueueJob[]): Promise<Map<number, A
         });
       },
     });
+    if (outMeta) {
+      outMeta.failover = failoverNotice;
+      if (batchErr) outMeta.error = batchErr;
+    }
     if (!map) {
-      finishAiJob(jobId, { error: batchErr ?? "模型未返回有效结论" });
+      const errMsg = (failoverNotice as AiFailoverNotice | null)?.message ?? batchErr ?? "模型未返回有效结论";
+      if (outMeta) outMeta.error = errMsg;
+      finishAiJob(jobId, { error: errMsg });
       return out;
     }
+    const latestModel = getAiSettings().model || s.model;
     const keptIds: number[] = [];
     const metricBuckets = new Map<string, { model: string; sourceId: string; reviewed: number; needsReview: number }>();
     for (const [idx, verdict] of map) {
       const job = items[idx];
       if (!job) continue;
-      const applied = applyVerdictToItem(job.itemId, verdict, s.model);
+      const applied = applyVerdictToItem(job.itemId, verdict, verdict.model || latestModel);
       if (applied) {
         processed += 1;
         out.set(job.itemId, applied);
@@ -421,7 +435,9 @@ export async function reviewFreshNow(items: AiQueueJob[]): Promise<Map<number, A
     }
     finishAiJob(jobId);
   } catch (err) {
-    finishAiJob(jobId, { error: err instanceof Error ? err.message : String(err) });
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (outMeta) outMeta.error = errMsg;
+    finishAiJob(jobId, { error: errMsg });
   }
   return out;
 }
@@ -497,13 +513,14 @@ async function drain(): Promise<void> {
         continue;
       }
       finishAiJob(jobId);
+      const latestModel = getAiSettings().model || s.model;
       const keptIds: number[] = [];
       const approvedBySource = new Map<string, number[]>();
       const metricBuckets = new Map<string, { model: string; sourceId: string; reviewed: number; needsReview: number }>();
       for (const [idx, verdict] of map) {
         const job = batch[idx];
         if (!job) continue;
-        const applied = applyVerdictToItem(job.itemId, verdict, s.model);
+        const applied = applyVerdictToItem(job.itemId, verdict, verdict.model || latestModel);
         if (applied) {
           processed += 1;
           if (applied.aiKeep) keptIds.push(job.itemId);
@@ -572,6 +589,8 @@ export type OfflineAiStats = {
   aiReady: boolean;
   model: string;
   activeProfileId: string;
+  autoFallbackOnError?: boolean;
+  lastFailover?: AiFailoverNotice | null;
   profiles: PublicAiModelProfile[];
   byPlatform: Record<DealPlatform, number>;
   byChannel: Record<DealChannel, number>;
@@ -764,6 +783,8 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
       aiReady: Boolean(s.enabled && s.baseUrl && s.model),
       model: s.model || "",
       activeProfileId: s.activeProfileId,
+      autoFallbackOnError: Boolean(s.autoFallbackOnError),
+      lastFailover: getLastAiFailover(),
       profiles: toPublicProfiles(s.profiles),
       byPlatform,
       byChannel,
@@ -881,6 +902,8 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     aiReady: Boolean(s.enabled && s.baseUrl && s.model),
     model: s.model || "",
     activeProfileId: s.activeProfileId,
+    autoFallbackOnError: Boolean(s.autoFallbackOnError),
+    lastFailover: getLastAiFailover(),
     profiles: toPublicProfiles(s.profiles),
     byPlatform,
     byChannel,
@@ -899,6 +922,7 @@ export async function reviewOfflineWithAi(
   rejected: number;
   stats: OfflineAiStats;
   error?: string;
+  failover?: AiFailoverNotice | null;
 }> {
   const s = getAiSettings();
   if (!s.enabled || !s.baseUrl || !s.model) {
@@ -942,7 +966,8 @@ export async function reviewOfflineWithAi(
     content: r.content ?? null,
     pushOnApprove: false,
   }));
-  const map = await reviewFreshNow(jobs);
+  const reviewMeta: { error?: string; failover?: AiFailoverNotice | null } = {};
+  const map = await reviewFreshNow(jobs, reviewMeta);
   let kept = 0;
   let highValue = 0;
   let rejected = 0;
@@ -957,6 +982,19 @@ export async function reviewOfflineWithAi(
       rejected += 1;
     }
   }
+  const appliedTotal = kept + rejected;
+  if (appliedTotal === 0 && (reviewMeta.error || reviewMeta.failover)) {
+    return {
+      ok: false,
+      scanned: rows.length,
+      kept: 0,
+      highValue: 0,
+      rejected: 0,
+      stats: offlineAiStats(),
+      error: reviewMeta.failover?.message || reviewMeta.error || "AI 筛选失败",
+      ...(reviewMeta.failover ? { failover: reviewMeta.failover } : {}),
+    };
+  }
   return {
     ok: true,
     scanned: rows.length,
@@ -964,5 +1002,6 @@ export async function reviewOfflineWithAi(
     highValue,
     rejected,
     stats: offlineAiStats(),
+    ...(reviewMeta.failover ? { failover: reviewMeta.failover } : {}),
   };
 }

@@ -83,6 +83,7 @@ const OpsPanel = lazy(async () => ({ default: (await import("./components/OpsPan
 const SiteAdminPanel = lazy(async () => ({ default: (await import("./components/SiteAdminPanel.tsx")).SiteAdminPanel }));
 const UserPushPanel = lazy(async () => ({ default: (await import("./components/UserPushPanel.tsx")).UserPushPanel }));
 import type {
+  AiFailoverNotice,
   BlockPreset,
   BlockRule,
   HotReport,
@@ -131,50 +132,111 @@ let SOURCE_NAMES: Record<string, string> = { ...SOURCE_LABEL };
 const sourceName = (id: string) => SOURCE_NAMES[id] ?? SOURCE_LABEL[id] ?? id;
 
 
-function useApi<T>(url: string | null, scope = ""): { data: T | null; loading: boolean; error: string | null; reload: () => void; update: (updater: (current: T | null) => T | null) => void } {
-  const [data, setData] = useState<T | null>(null);
-  const [loading, setLoading] = useState(Boolean(url));
+const API_SWR_CACHE = new Map<string, unknown>();
+const API_SWR_CACHE_MAX = 48;
+
+function setApiSwrCache(key: string, value: unknown) {
+  if (!key) return;
+  if (API_SWR_CACHE.has(key)) API_SWR_CACHE.delete(key);
+  API_SWR_CACHE.set(key, value);
+  while (API_SWR_CACHE.size > API_SWR_CACHE_MAX) {
+    const oldest = API_SWR_CACHE.keys().next().value;
+    if (oldest !== undefined) API_SWR_CACHE.delete(oldest);
+    else break;
+  }
+}
+
+function clearApiSwrCache() {
+  API_SWR_CACHE.clear();
+}
+
+function useApi<T>(url: string | null, scope = ""): {
+  data: T | null;
+  loading: boolean;
+  isStale: boolean;
+  error: string | null;
+  reload: () => void;
+  update: (updater: (current: T | null) => T | null) => void;
+} {
+  const key = url ? `${scope}::${url}` : "";
+  const cached = key && API_SWR_CACHE.has(key) ? (API_SWR_CACHE.get(key) as T) : undefined;
+  const [data, setData] = useState<T | null>(() => (cached !== undefined ? cached : null));
+  const [fetching, setFetching] = useState(Boolean(url));
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
-  const [loadedKey, setLoadedKey] = useState("");
-  const key = (url ?? "") + ":" + scope;
-  const update = useCallback((updater: (current: T | null) => T | null) => {
-    setData(updater);
-    setLoadedKey(key);
+  const [loadedKey, setLoadedKey] = useState(() => (cached !== undefined ? key : ""));
+  const [loadedScope, setLoadedScope] = useState(() => (cached !== undefined ? scope : ""));
+
+  const update = useCallback(
+    (updater: (current: T | null) => T | null) => {
+      setData((prev) => {
+        const next = updater(prev);
+        if (key && next !== null) setApiSwrCache(key, next);
+        return next;
+      });
+      setLoadedKey(key);
+      setLoadedScope(scope);
+    },
+    [key, scope],
+  );
+
+  const reload = useCallback(() => {
+    if (key) API_SWR_CACHE.delete(key);
+    setNonce((n) => n + 1);
   }, [key]);
-  const reload = useCallback(() => setNonce((n) => n + 1), []);
 
   useEffect(() => {
     if (!url) {
-      setData(null);
       setError(null);
-      setLoading(false);
+      setFetching(false);
       return;
     }
     const ac = new AbortController();
-    setLoading(true);
+    setFetching(true);
     fetch(url, { signal: ac.signal, cache: nonce > 0 ? "no-cache" : "default" })
       .then(async (r) => {
         if (!r.ok) {
-          const body = await r.json().catch(() => ({})) as { error?: string };
+          const body = (await r.json().catch(() => ({}))) as { error?: string };
           throw new Error(body.error ?? `${r.status} ${r.statusText}`);
         }
         return (await r.json()) as T;
       })
       .then((d) => {
-        if (!ac.signal.aborted) { setData(d); setLoadedKey(key); setError(null); }
+        if (ac.signal.aborted) return;
+        setApiSwrCache(key, d);
+        setData(d);
+        setLoadedKey(key);
+        setLoadedScope(scope);
+        setError(null);
       })
       .catch((e: unknown) => {
         if (ac.signal.aborted) return;
         setLoadedKey(key);
-        setData(null);
+        setLoadedScope(scope);
         setError(String(e));
       })
-      .finally(() => { if (!ac.signal.aborted) setLoading(false); });
+      .finally(() => {
+        if (!ac.signal.aborted) setFetching(false);
+      });
     return () => ac.abort();
-  }, [url, nonce, key]);
+  }, [url, nonce, key, scope]);
 
-  return { data: url && loadedKey === key ? data : null, loading: Boolean(url) && (loading || loadedKey !== key), error: url && loadedKey === key ? error : null, reload, update };
+  // 同一身份 scope 下切换 Tab 保留上一屏数据或直接命中 SWR 缓存，避免清零触发骨架屏闪烁与布局抖动；
+  // 一旦身份 scope 变化（登录/登出/切换管理员），立刻隔离清空，绝不跨身份泄露旧数据。
+  const effectiveData: T | null = !url
+    ? null
+    : loadedKey === key
+      ? data
+      : cached !== undefined
+        ? cached
+        : loadedScope === scope
+          ? data
+          : null;
+  const isStale = Boolean(url) && loadedKey !== key && cached === undefined && effectiveData !== null;
+  const isLoading = Boolean(url) && (fetching || (loadedKey !== key && cached === undefined));
+  const effectiveError = url && loadedKey === key ? error : null;
+
+  return { data: effectiveData, loading: isLoading, isStale, error: effectiveError, reload, update };
 }
 
 function Toast({ message }: { message: string | null }) {
@@ -413,6 +475,8 @@ export function App() {
   const [offlineReviewing, setOfflineReviewing] = useState(false);
   const [offlineSwitchingModel, setOfflineSwitchingModel] = useState(false);
   const [offlineModelError, setOfflineModelError] = useState<string | null>(null);
+  const [offlineFailover, setOfflineFailover] = useState<AiFailoverNotice | null>(null);
+  const [dismissedOfflineFailoverAt, setDismissedOfflineFailoverAt] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"compact" | "grid2" | "grid3">(() => {
     if (typeof localStorage === "undefined") return "compact";
     const saved = localStorage.getItem("radar_view_mode");
@@ -660,7 +724,9 @@ export function App() {
     aiReady: boolean;
     model?: string;
     activeProfileId?: string;
-    profiles?: { id: string; name: string; provider: string; model: string; hasKey: boolean; keyHint: string }[];
+    autoFallbackOnError?: boolean;
+    lastFailover?: AiFailoverNotice | null;
+    profiles?: { id: string; name: string; provider: string; model: string; hasKey: boolean; keyHint: string; autoFallbackOnError?: boolean; health?: { label: string; error: string; switchedAway?: boolean; at: string } | null }[];
     byPlatform?: Record<DealPlatform, number>;
     byChannel?: Record<DealChannel, number>;
   }>(tab === "feed" && preset === "offline" ? offlineStatsUrl : null, identityScope);
@@ -701,29 +767,22 @@ export function App() {
     }
     let alive = true;
     let remaining = 5;
+    offlineSigRef.current = "";
     setOfflineCountdown(5);
 
     const checkNow = async () => {
       if (!alive || document.hidden || detail) return;
       setOfflineChecking(true);
       try {
-        const res = await fetch(offlineStatsUrl);
+        const res = await fetch(offlineStatsUrl, { cache: "no-cache" });
         if (!res.ok || !alive) return;
-        const j = (await res.json()) as {
-          latestId?: number;
-          total?: number;
-          kept?: number;
-          urgentCount?: number;
-          highCount?: number;
-          rejected?: number;
-          pending?: number;
-        };
-        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.rejected ?? 0}:${j.pending ?? 0}`;
+        const j = (await res.json()) as NonNullable<typeof offlineAi.data>;
+        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.rejected ?? 0}:${j.pending ?? 0}:${j.activeProfileId ?? ""}:${j.lastFailover?.at ?? ""}`;
         if (!offlineSigRef.current) {
           offlineSigRef.current = sig;
         } else if (sig !== offlineSigRef.current) {
           offlineSigRef.current = sig;
-          offlineAi.reload();
+          offlineAi.update(() => j);
           items.reload();
         }
       } catch {
@@ -774,6 +833,7 @@ export function App() {
           notify(msg);
         } else {
           setOfflineModelError(null);
+          setOfflineFailover(null);
           notify(t("已切换 AI 模型为：{name}", { name: data.activeProfile?.name || data.activeProfile?.model || profileId }));
           offlineAi.reload();
         }
@@ -790,6 +850,7 @@ export function App() {
     async (mode: "pending" | "recent" = "pending") => {
       if (offlineReviewing) return;
       setOfflineReviewing(true);
+      setOfflineModelError(null);
       try {
         const res = await fetch("/api/ai/offline/review", {
           method: "POST",
@@ -803,26 +864,38 @@ export function App() {
           highValue?: number;
           rejected?: number;
           error?: string;
+          failover?: AiFailoverNotice | null;
         };
+        if (data.failover) {
+          setOfflineFailover(data.failover);
+          setDismissedOfflineFailoverAt(null);
+        }
         if (!res.ok || data.ok === false) {
-          notify(data.error ?? t("AI 筛选失败"));
+          const msg = data.error ?? t("AI 筛选失败");
+          setOfflineModelError(msg);
+          notify(msg);
+          offlineAi.reload();
         } else if (!data.scanned) {
           notify(t("当前没有待筛选的实物福利条目"));
         } else {
           notify(
-            t("AI 已筛选 {scanned} 条：保留 {kept} 条（高分精选 {high}），拦截低质 {rejected} 条", {
-              scanned: data.scanned ?? 0,
-              kept: data.kept ?? 0,
-              high: data.highValue ?? 0,
-              rejected: data.rejected ?? 0,
-            }),
+            data.failover?.switched
+              ? `${data.failover.message} 已筛选 ${data.scanned ?? 0} 条（保留 ${data.kept ?? 0} / 拦截 ${data.rejected ?? 0}）`
+              : t("AI 已筛选 {scanned} 条：保留 {kept} 条（高分精选 {high}），拦截低质 {rejected} 条", {
+                  scanned: data.scanned ?? 0,
+                  kept: data.kept ?? 0,
+                  high: data.highValue ?? 0,
+                  rejected: data.rejected ?? 0,
+                }),
           );
           items.reload();
           stats.reload();
           offlineAi.reload();
         }
       } catch {
-        notify(t("AI 筛选请求失败，请稍后重试"));
+        const msg = t("AI 筛选请求失败，请稍后重试");
+        setOfflineModelError(msg);
+        notify(msg);
       } finally {
         setOfflineReviewing(false);
       }
@@ -952,6 +1025,7 @@ export function App() {
         notify(err.error ?? t("操作失败"));
         return;
       }
+      clearApiSwrCache();
       items.reload();
       stats.reload();
       if (detail && detail.id === id) {
@@ -1024,6 +1098,7 @@ export function App() {
       }
       notify(t("已屏蔽「{pattern}」", { pattern }));
       blockRules.reload();
+      clearApiSwrCache();
       items.reload();
       stats.reload();
       setBlockedPreview(null);
@@ -1069,6 +1144,7 @@ export function App() {
   );
 
   const refreshAll = useCallback(() => {
+    clearApiSwrCache();
     items.reload();
     stats.reload();
     sources.reload();
@@ -1431,39 +1507,55 @@ export function App() {
             </button>
           ))}
           {tabs.length > 4 && <div className="mx-1 h-4 w-px shrink-0 self-center bg-ink-200 lg:hidden" />}
-          {tabs.slice(4).map((t, index) => {
+          {tabs.slice(4).map((navItem, index) => {
             const previous = tabs[index + 3];
-            const group = navigationGroup(t.key);
-            return <Fragment key={t.key}>
-              {(index === 0 || !previous || group !== navigationGroup(previous.key)) && <div className="hidden px-2.5 pt-3 pb-1 text-[12px] font-medium text-ink-500 lg:block">{group}</div>}
+            const group = navigationGroup(navItem.key);
+            return <Fragment key={navItem.key}>
+              {(index === 0 || !previous || group !== navigationGroup(previous.key)) && (
+                group === t("站点管理") && adminReady ? (
+                  <button
+                    type="button"
+                    onClick={() => { setWorkspaceScope("site"); handleTab("admin"); }}
+                    className={
+                      "hidden w-full px-2.5 pt-3 pb-1 text-left text-[12px] font-medium transition-colors lg:block " +
+                      (tab === "admin" ? "text-accent" : "text-ink-500 hover:text-ink-900")
+                    }
+                    title={t("打开管理区总览")}
+                  >
+                    {group}
+                  </button>
+                ) : (
+                  <div className="hidden px-2.5 pt-3 pb-1 text-[12px] font-medium text-ink-500 lg:block">{group}</div>
+                )
+              )}
             <button
-              key={t.key}
+              key={navItem.key}
               type="button"
-              data-tab={t.key}
-              aria-label={t.label}
-              aria-current={tab === t.key ? "page" : undefined}
-              onClick={() => handleTab(t.key)}
+              data-tab={navItem.key}
+              aria-label={navItem.label}
+              aria-current={tab === navItem.key ? "page" : undefined}
+              onClick={() => handleTab(navItem.key)}
               className={
                 "flex shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors lg:w-full " +
-                (tab === t.key
+                (tab === navItem.key
                   ? "bg-brand-subtle font-semibold text-accent lg:bg-canvas-subtle lg:text-ink-950"
                   : "text-ink-600 hover:bg-canvas-subtle/70 hover:text-ink-950")
               }
             >
               <span className="flex items-center gap-2">
-                <t.icon size={14} className={tab === t.key ? "lg:text-accent" : "text-ink-400"} />
-                {t.label}
+                <navItem.icon size={14} className={tab === navItem.key ? "lg:text-accent" : "text-ink-400"} />
+                {navItem.label}
               </span>
-              {typeof t.badge === "number" && t.badge > 0 && (
+              {typeof navItem.badge === "number" && navItem.badge > 0 && (
                 <span
                   className={
                     "rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums " +
-                    (tab === t.key
+                    (tab === navItem.key
                       ? "bg-surface text-accent lg:text-ink-700"
                       : "bg-ink-200/80 text-ink-600")
                   }
                 >
-                  {t.badge}
+                  {navItem.badge}
                 </span>
               )}
             </button>
@@ -1521,13 +1613,68 @@ export function App() {
                   </button>
                 ))}
               </nav>
-            ) : (
-              <>
-                <span className="text-ink-500">{tab === "me" || ((tab === "rules" || tab === "push") && effectiveScope === "personal") ? t("个人空间") : ADMIN_TABS.has(tab) || tab === "admin" ? t("管理工作台") : t("公开内容")}</span>
-                <ChevronRight size={12} className="text-ink-300" />
-                <span className="font-medium text-ink-900">{tabs.find((t) => t.key === tab)?.label ?? t("管理区")}</span>
-              </>
-            )}
+            ) : (() => {
+              const isPersonalView = tab === "me" || ((tab === "rules" || tab === "push") && effectiveScope === "personal");
+              const isAdminView = !isPersonalView && (tab === "admin" || ADMIN_TABS.has(tab));
+              const isAdminSubPage = isAdminView && tab !== "admin";
+              const isPersonalSubPage = isPersonalView && tab !== "me";
+              const currentLabel = isAdminSubPage
+                ? (ADMIN_ENTRIES.find((e) => e.key === tab)?.label ?? tabs.find((item) => item.key === tab)?.label ?? tab)
+                : (tabs.find((item) => item.key === tab)?.label ?? t("管理区"));
+
+              const crumbs: Array<{ label: string; onClick?: () => void }> = isAdminView
+                ? isAdminSubPage
+                  ? [
+                      { label: t("管理工作台"), onClick: () => { setWorkspaceScope("site"); handleTab("admin"); } },
+                      { label: t("管理区"), onClick: () => { setWorkspaceScope("site"); handleTab("admin"); } },
+                      { label: currentLabel },
+                    ]
+                  : [
+                      { label: t("管理工作台") },
+                      { label: t("管理区") },
+                    ]
+                : isPersonalView
+                  ? isPersonalSubPage
+                    ? [
+                        { label: t("个人空间"), onClick: () => handleTab("me") },
+                        { label: t("个人中心"), onClick: () => handleTab("me") },
+                        { label: currentLabel },
+                      ]
+                    : [
+                        { label: t("个人空间") },
+                        { label: currentLabel },
+                      ]
+                  : [
+                      { label: t("公开内容"), ...(tab !== "feed" ? { onClick: () => handleTab("feed") } : {}) },
+                      { label: currentLabel },
+                    ];
+
+              return (
+                <nav className="flex min-w-0 items-center gap-1.5" aria-label={t("面包屑导航")}>
+                  {crumbs.map((crumb, idx) => {
+                    const isLast = idx === crumbs.length - 1;
+                    return (
+                      <Fragment key={`${crumb.label}-${idx}`}>
+                        {idx > 0 && <ChevronRight size={12} className="shrink-0 text-ink-300" />}
+                        {crumb.onClick && !isLast ? (
+                          <button
+                            type="button"
+                            onClick={crumb.onClick}
+                            className="truncate rounded px-1 py-0.5 text-ink-500 transition-colors hover:bg-canvas-subtle hover:text-ink-950"
+                          >
+                            {crumb.label}
+                          </button>
+                        ) : (
+                          <span className={isLast ? "truncate font-medium text-ink-900" : "truncate text-ink-500"}>
+                            {crumb.label}
+                          </span>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </nav>
+              );
+            })()}
           </div>
 
           <div className="flex shrink-0 items-center gap-2.5 text-[12px] text-ink-500">
@@ -1600,6 +1747,11 @@ export function App() {
             subject={tab === "rules" ? "rules" : tab === "push" ? "push" : "admin"}
             canSwitch={Boolean(isPublicSite && me && (tab === "rules" || tab === "push"))}
             siteAllowed={adminReady} onChange={changeWorkspace} onOpenProfile={() => handleTab("me")}
+            onBackToAdmin={
+              adminReady && ADMIN_TABS.has(tab) && (tab === "rules" || tab === "push" ? effectiveScope === "site" : true)
+                ? () => { setWorkspaceScope("site"); handleTab("admin"); }
+                : undefined
+            }
           />}
           {configurationError && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-md bg-alert-subtle p-3 text-[13px] text-alert">
             <span>{t("配置加载失败：")}{configurationError}</span>
@@ -1708,7 +1860,8 @@ export function App() {
 
               <FeedToolbar
                 policyLabels={preset === "offline" && offlineAiMode === "rejected" ? [t("已拦截（仅管理员）")] : policyLabels}
-                loading={items.loading}
+                loading={items.isStale || (items.loading && !items.data)}
+                hasData={Boolean(items.data)}
                 total={items.data?.total ?? 0}
                 view={viewMode}
                 onView={updateViewMode}
@@ -1778,7 +1931,9 @@ export function App() {
                           >
                             {offlineAi.data.profiles.map((p) => (
                               <option key={p.id} value={p.id}>
-                                {p.name} {p.hasKey ? "✓" : "(需配 Key)"}
+                                {p.name}
+                                {p.autoFallbackOnError ? " ⇄" : ""}
+                                {p.health ? ` [异常:${p.health.label}]` : ""} {p.hasKey ? "✓" : "(需配 Key)"}
                               </option>
                             ))}
                           </select>
@@ -1933,6 +2088,48 @@ export function App() {
                     </div>
                   )}
 
+                  {adminReady && (() => {
+                    const notice = offlineFailover ?? offlineAi.data?.lastFailover ?? null;
+                    if (!notice || notice.at === dismissedOfflineFailoverAt) return null;
+                    if (!notice.switched && offlineModelError) return null;
+                    return (
+                      <div
+                        className={
+                          "mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] " +
+                          (notice.switched
+                            ? "border-brand-border bg-brand-subtle/60 text-ink-800"
+                            : "border-alert-border bg-alert-subtle text-alert")
+                        }
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <RefreshCw size={11} className={notice.switched ? "shrink-0 text-accent" : "shrink-0 text-alert"} />
+                          <span className="min-w-0 break-words">{notice.message}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleTab("ai")}
+                            className="font-semibold underline"
+                          >
+                            {t("查看模型配置")} →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDismissedOfflineFailoverAt(notice.at);
+                              setOfflineFailover(null);
+                              void fetch("/api/ai/failover/dismiss", { method: "POST" }).catch(() => {});
+                            }}
+                            className="text-ink-500 hover:text-ink-800"
+                            title={t("关闭提示")}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {adminReady && offlineModelError && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-alert-border bg-alert-subtle px-2.5 py-1.5 text-[11px] text-alert">
                       <span>{offlineModelError}</span>
@@ -1945,7 +2142,7 @@ export function App() {
                           }}
                           className="font-semibold underline"
                         >
-                          前往「AI 引擎」填写密钥 →
+                          前往「AI 引擎」管理模型 →
                         </button>
                         <button
                           type="button"
@@ -2290,30 +2487,27 @@ export function App() {
                           );
                         })()}
 
-                        {/* 时间窗口下拉（统一 h-8 与 Lucide 箭头，与两侧筛选器严格对齐） */}
-                        <div className="relative inline-flex items-center">
-                          <select
-                            value={range}
-                            onChange={(e) => setRange(e.target.value)}
-                            className={
-                              "h-8 cursor-pointer appearance-none rounded-md border pr-7 pl-2.5 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
-                              (range !== "auto"
-                                ? "border-brand-border bg-brand-subtle text-accent"
-                                : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
-                            }
-                            title={t("发布时间窗口")}
-                          >
-                            <option value="auto">
-                              {t("时间：")}{preset === "verified" ? t("7天内") : t("不限")}
-                            </option>
-                            <option value="all">{t("时间：不限")}</option>
-                            <option value="1d">{t("24 小时内")}</option>
-                            <option value="3d">{t("3 天内")}</option>
-                            <option value="7d">{t("一周内")}</option>
-                            <option value="30d">{t("一个月内")}</option>
-                          </select>
-                          <ChevronDown size={12} className="pointer-events-none absolute right-2 text-ink-400" />
-                        </div>
+                        {/* 时间窗口下拉（复用全局 select 统一下拉箭头，避免双箭头重影） */}
+                        <select
+                          value={range}
+                          onChange={(e) => setRange(e.target.value)}
+                          className={
+                            "h-8 cursor-pointer rounded-md border pl-2.5 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
+                            (range !== "auto"
+                              ? "border-brand-border bg-brand-subtle text-accent"
+                              : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
+                          }
+                          title={t("发布时间窗口")}
+                        >
+                          <option value="auto">
+                            {t("时间：")}{preset === "verified" ? t("7天内") : t("不限")}
+                          </option>
+                          <option value="all">{t("时间：不限")}</option>
+                          <option value="1d">{t("24 小时内")}</option>
+                          <option value="3d">{t("3 天内")}</option>
+                          <option value="7d">{t("一周内")}</option>
+                          <option value="30d">{t("一个月内")}</option>
+                        </select>
 
                         {/* 高级筛选独立选择面板（弹出式，不挤占工具栏行内空间） */}
                         <div className="filter-popover relative" ref={advRef}>
@@ -2676,7 +2870,7 @@ export function App() {
                             value={sort}
                             onChange={(e) => setSort(e.target.value)}
                             className={
-                              "h-8 cursor-pointer appearance-none rounded-md border pr-7 pl-7 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
+                              "h-8 cursor-pointer rounded-md border pl-7 text-[12px] font-medium outline-none transition-colors focus:border-accent " +
                               (sort !== "newest"
                                 ? "border-brand-border bg-brand-subtle text-accent"
                                 : "border-transparent bg-canvas text-ink-600 hover:bg-canvas-subtle hover:text-ink-900")
@@ -2689,7 +2883,6 @@ export function App() {
                             <option value="expiring">{t("快截止")}</option>
                             {preset !== "news" && preset !== "info" && <option value="price_asc">{t("低价")}</option>}
                           </select>
-                          <ChevronDown size={12} className="pointer-events-none absolute right-2 text-ink-400" />
                         </div>
 
                         <div className="relative flex min-w-0 flex-1 items-center sm:w-[220px] sm:flex-none lg:w-[250px]">
@@ -2745,106 +2938,131 @@ export function App() {
               </div>}
 
 
-              {items.error && (
-                <div role="alert" className="mx-3.5 my-3 rounded-lg border border-alert-border bg-alert-subtle p-4 text-[13px] text-alert sm:mx-6">
-                  {t("加载失败：")}{items.error} <button type="button" onClick={items.reload} className="ml-2 underline">{t("重新加载")}</button>
-                </div>
-              )}
-              {items.loading && !visible.length && <div role="status" aria-label={t("资源加载中")} className="divide-y divide-ink-100">
-                {Array.from({ length: 5 }, (_, index) => <div key={index} className="flex items-center gap-4 px-6 py-5">
-                  <div className="h-4 w-9 rounded bg-ink-100" /><div className="flex-1 space-y-2"><div className="h-3 w-2/3 rounded bg-ink-100" /><div className="h-2.5 w-1/3 rounded bg-ink-100" /></div>
-                </div>)}
-              </div>}
-
-              {viewMode === "compact" ? (
-                <div key={`compact-${preset}`} className="list-enter">
-                  {visible.map((item) => (
-                    <Fragment key={item.id}>
-                      <CompactRow
-                        item={item}
-                        showSummary={showRowSummary || preset === "offline" || preset === "rejected"}
-                        sourceName={sourceName}
-                        selected={detail?.id === item.id}
-                        onPatch={patch}
-                        onOpen={setDetail}
-                        onQuickBlock={setQuickBlock}
-                        onCopyCode={copyCode}
-                        onAffiliateCopy={adminReady ? copyAffiliate : undefined}
-                        onQuickRestore={adminReady ? quickRestoreItem : undefined}
-                        expanded={relatedOpen === item.id}
-                        onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
-                      />
-                      {relatedOpen === item.id && relatedMap[item.id] ? (
-                        <div className="pop-enter border-b border-ink-100 bg-surface-hover px-3.5 py-2 sm:px-6">
-                          <div className="mb-1 text-[11px] font-medium text-ink-500">
-                            {t("同一事件 / 福利的其他 {n} 条来源报道", { n: relatedMap[item.id]!.length })}
-                          </div>
-                          <ul className="space-y-1">
-                            {relatedMap[item.id]!.map((r) => (
-                              <li key={r.id} className="flex items-center gap-2 text-[12px]">
-                                <span className="w-20 shrink-0 truncate text-ink-500 sm:w-28">{r.sourceName ?? r.source_id}</span>
-                                <a
-                                  href={r.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="truncate text-ink-700 hover:text-accent hover:underline"
-                                >
-                                  {r.title}
-                                </a>
-                                <span className="shrink-0 font-mono text-[11px] text-ink-400">
-                                  {String(r.first_seen_at).slice(5, 16).replace("T", " ")}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      ) : null}
-                    </Fragment>
-                  ))}
-                </div>
-              ) : (
-                <div
-                  key={`grid-${preset}-${viewMode}`}
-                  className={
-                    "list-enter " +
-                    (viewMode === "grid3"
-                      ? "grid grid-cols-1 gap-3.5 px-3.5 py-3 md:grid-cols-2 xl:grid-cols-3 sm:px-6 sm:py-4"
-                      : "grid grid-cols-1 gap-3.5 px-3.5 py-3 md:grid-cols-2 sm:px-6 sm:py-4")
-                  }
-                >
-                  {visible.map((item) => (
-                    <ItemCard
-                      key={item.id}
-                      item={item}
-                      sourceName={sourceName}
-                      onPatch={patch}
-                      onOpen={setDetail}
-                      onQuickBlock={setQuickBlock}
-                      onCopyCode={copyCode}
-                      onAffiliateCopy={adminReady ? copyAffiliate : undefined}
-                      onQuickRestore={adminReady ? quickRestoreItem : undefined}
-                      expanded={relatedOpen === item.id}
-                      relatedItems={relatedOpen === item.id ? relatedMap[item.id] : undefined}
-                      onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
-                    />
-                  ))}
-                </div>
-              )}
-
-              {!items.loading && !items.error && !visible.length && (
-                <div className="flex flex-col items-center gap-3 px-6 py-20 text-center">
-                  <Radar size={28} className="text-ink-300" />
-                  <div className="text-[17px] font-medium text-ink-900">{preset === "hidden" ? t("还没有已关闭的内容") : preset === "starred" ? t("还没有符合条件的收藏") : t("当前条件下暂无内容")}</div>
-                  <p className="max-w-md text-[13px] leading-relaxed text-ink-500">
-                    {preset === "hidden" ? t("列表里点“不想看”的内容会来到这里，需要时可恢复。") : preset === "starred" ? t("点资源旁的星标即可收藏；已收藏但未显示时，可先清除筛选。") : t("「{channel}」暂时没有匹配结果，可以清除条件或浏览全部收录。", { channel: PRESETS.find((p) => p.key === preset)?.label ?? t("当前频道") })}
-                  </p>
-                  {preset === "pan" && isPublicSite && <p className="max-w-md text-[12px] leading-relaxed text-ink-500">{t("网盘与网课条目的可见范围由站点访问策略决定；第三方分享请核对来源与版权。")}</p>}
-                  <div className="flex gap-2">
-                    {activeFilterCount > 0 && <button type="button" onClick={resetFilters} className="rounded-md border border-ink-200 px-4 py-2 text-[12px] font-medium text-ink-700 hover:bg-ink-100">{t("清除当前条件")}</button>}
-                    <button type="button" onClick={() => { resetFilters(); setPreset("all"); }} className="rounded-md bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover">{t("浏览全部收录")}</button>
+              {/* 列表容器固定最小视口高度 + 零占位顶部细进度条：切换 Tab 时保留旧列表平滑过渡，不塌陷、不闪骨架屏、不顶起页脚 */}
+              <div className="relative min-h-[62vh]">
+                {items.isStale && (
+                  <div
+                    role="progressbar"
+                    aria-label={t("切换加载中")}
+                    className="feed-progress-track pointer-events-none absolute inset-x-0 top-0 z-10 h-[2px] overflow-hidden bg-brand-subtle"
+                  >
+                    <div className="feed-progress-bar h-full rounded-full bg-accent-solid" />
                   </div>
-                </div>
-              )}
+                )}
+
+                {items.error && (
+                  <div role="alert" className="mx-3.5 my-3 rounded-lg border border-alert-border bg-alert-subtle p-4 text-[13px] text-alert sm:mx-6">
+                    {t("加载失败：")}{items.error} <button type="button" onClick={items.reload} className="ml-2 underline">{t("重新加载")}</button>
+                  </div>
+                )}
+
+                {/* 仅在首次冷启动尚无任何数据时展示骨架占位；Tab 切换已有内容时不闪烁骨架屏 */}
+                {items.loading && !items.data && (
+                  <div role="status" aria-label={t("资源加载中")} className="divide-y divide-ink-100">
+                    {Array.from({ length: 8 }, (_, index) => (
+                      <div key={index} className="flex items-center gap-4 px-3.5 py-4 sm:px-6">
+                        <div className="h-4 w-9 rounded bg-ink-100" />
+                        <div className="flex-1 space-y-2">
+                          <div className="h-3.5 w-2/3 rounded bg-ink-100" />
+                          <div className="h-2.5 w-1/3 rounded bg-ink-100" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {visible.length > 0 && (
+                  viewMode === "compact" ? (
+                    <div className={"transition-opacity duration-150 " + (items.isStale ? "opacity-60" : "opacity-100")}>
+                      {visible.map((item) => (
+                        <Fragment key={item.id}>
+                          <CompactRow
+                            item={item}
+                            showSummary={showRowSummary || preset === "offline" || preset === "rejected"}
+                            sourceName={sourceName}
+                            selected={detail?.id === item.id}
+                            onPatch={patch}
+                            onOpen={setDetail}
+                            onQuickBlock={setQuickBlock}
+                            onCopyCode={copyCode}
+                            onAffiliateCopy={adminReady ? copyAffiliate : undefined}
+                            onQuickRestore={adminReady ? quickRestoreItem : undefined}
+                            expanded={relatedOpen === item.id}
+                            onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
+                          />
+                          {relatedOpen === item.id && relatedMap[item.id] ? (
+                            <div className="pop-enter border-b border-ink-100 bg-surface-hover px-3.5 py-2 sm:px-6">
+                              <div className="mb-1 text-[11px] font-medium text-ink-500">
+                                {t("同一事件 / 福利的其他 {n} 条来源报道", { n: relatedMap[item.id]!.length })}
+                              </div>
+                              <ul className="space-y-1">
+                                {relatedMap[item.id]!.map((r) => (
+                                  <li key={r.id} className="flex items-center gap-2 text-[12px]">
+                                    <span className="w-20 shrink-0 truncate text-ink-500 sm:w-28">{r.sourceName ?? r.source_id}</span>
+                                    <a
+                                      href={r.url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="truncate text-ink-700 hover:text-accent hover:underline"
+                                    >
+                                      {r.title}
+                                    </a>
+                                    <span className="shrink-0 font-mono text-[11px] text-ink-400">
+                                      {String(r.first_seen_at).slice(5, 16).replace("T", " ")}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : null}
+                        </Fragment>
+                      ))}
+                    </div>
+                  ) : (
+                    <div
+                      className={
+                        "transition-opacity duration-150 " +
+                        (items.isStale ? "opacity-60 " : "opacity-100 ") +
+                        (viewMode === "grid3"
+                          ? "grid grid-cols-1 gap-3.5 px-3.5 py-3 md:grid-cols-2 xl:grid-cols-3 sm:px-6 sm:py-4"
+                          : "grid grid-cols-1 gap-3.5 px-3.5 py-3 md:grid-cols-2 sm:px-6 sm:py-4")
+                      }
+                    >
+                      {visible.map((item) => (
+                        <ItemCard
+                          key={item.id}
+                          item={item}
+                          sourceName={sourceName}
+                          onPatch={patch}
+                          onOpen={setDetail}
+                          onQuickBlock={setQuickBlock}
+                          onCopyCode={copyCode}
+                          onAffiliateCopy={adminReady ? copyAffiliate : undefined}
+                          onQuickRestore={adminReady ? quickRestoreItem : undefined}
+                          expanded={relatedOpen === item.id}
+                          relatedItems={relatedOpen === item.id ? relatedMap[item.id] : undefined}
+                          onToggleRelated={(id) => setRelatedOpen((cur) => (cur === id ? null : id))}
+                        />
+                      ))}
+                    </div>
+                  )
+                )}
+
+                {!items.loading && !items.isStale && !items.error && !visible.length && (
+                  <div className="flex flex-col items-center gap-3 px-6 py-20 text-center">
+                    <Radar size={28} className="text-ink-300" />
+                    <div className="text-[17px] font-medium text-ink-900">{preset === "hidden" ? t("还没有已关闭的内容") : preset === "starred" ? t("还没有符合条件的收藏") : t("当前条件下暂无内容")}</div>
+                    <p className="max-w-md text-[13px] leading-relaxed text-ink-500">
+                      {preset === "hidden" ? t("列表里点“不想看”的内容会来到这里，需要时可恢复。") : preset === "starred" ? t("点资源旁的星标即可收藏；已收藏但未显示时，可先清除筛选。") : t("「{channel}」暂时没有匹配结果，可以清除条件或浏览全部收录。", { channel: PRESETS.find((p) => p.key === preset)?.label ?? t("当前频道") })}
+                    </p>
+                    {preset === "pan" && isPublicSite && <p className="max-w-md text-[12px] leading-relaxed text-ink-500">{t("网盘与网课条目的可见范围由站点访问策略决定；第三方分享请核对来源与版权。")}</p>}
+                    <div className="flex gap-2">
+                      {activeFilterCount > 0 && <button type="button" onClick={resetFilters} className="rounded-md border border-ink-200 px-4 py-2 text-[12px] font-medium text-ink-700 hover:bg-ink-100">{t("清除当前条件")}</button>}
+                      <button type="button" onClick={() => { resetFilters(); setPreset("all"); }} className="rounded-md bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover">{t("浏览全部收录")}</button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </>
           )}
 

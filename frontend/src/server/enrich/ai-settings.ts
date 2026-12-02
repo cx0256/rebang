@@ -11,6 +11,9 @@ import { CATEGORY_DESC, CATEGORY_KEYS, isCategory, isObtainMode } from "../../sh
 import {
   AI_MODEL_PRESETS,
   inferAiProvider,
+  type AiFailoverCandidateFailure,
+  type AiFailoverNotice,
+  type AiModelHealth,
   type AiModelProfile,
   type PublicAiModelProfile,
 } from "../../shared/ai-models.ts";
@@ -94,9 +97,12 @@ export type AiSettings = {
   maxCompletionTokens?: number;
   /** 当前模型的厂商扩展请求体参数（如 TeleAI chat_template_kwargs） */
   extraBody?: Record<string, unknown>;
+  /** 当前模型是否开启「查询失败自动切换」（与 activeProfile.autoFallbackOnError 同步） */
+  autoFallbackOnError?: boolean;
 };
 
 const SETTINGS_KEY = "ai";
+const PROFILE_HEALTH_KEY = "ai_profile_health";
 const DEFAULT_MAX_ITEMS = 60;
 
 /** 分类清单与说明由 shared/taxonomy.ts 生成，加分类不用再改提示词 */
@@ -168,6 +174,7 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   activeProfileId: "deepseek-chat",
   profiles: [],
   deletedPresetIds: [],
+  autoFallbackOnError: false,
 };
 
 function numOr(v: unknown, fallback: number, min: number, max: number): number {
@@ -224,6 +231,10 @@ function normalizeProfile(
       : existing?.maxCompletionTokens;
   const extraBody =
     raw.extraBody !== undefined ? sanitizeExtraBody(raw.extraBody) : existing?.extraBody;
+  const autoFallbackOnError =
+    typeof raw.autoFallbackOnError === "boolean"
+      ? raw.autoFallbackOnError
+      : Boolean(existing?.autoFallbackOnError);
   return {
     id,
     name,
@@ -231,6 +242,7 @@ function normalizeProfile(
     baseUrl,
     model,
     apiKey,
+    autoFallbackOnError,
     ...(temperature !== undefined ? { temperature } : {}),
     ...(maxCompletionTokens !== undefined ? { maxCompletionTokens } : {}),
     ...(extraBody ? { extraBody } : {}),
@@ -272,6 +284,7 @@ function ensureProfilesHydrated(s: AiSettings): AiSettings {
         baseUrl: preset.baseUrl,
         model: preset.model,
         apiKey: "",
+        autoFallbackOnError: Boolean(preset.autoFallbackOnError),
         temperature: preset.temperature,
         maxCompletionTokens: preset.maxCompletionTokens,
         extraBody: preset.extraBody ? { ...preset.extraBody } : undefined,
@@ -304,6 +317,7 @@ function ensureProfilesHydrated(s: AiSettings): AiSettings {
         baseUrl: s.baseUrl.replace(/\/+$/, ""),
         model: s.model,
         apiKey: s.apiKey,
+        autoFallbackOnError: Boolean(s.autoFallbackOnError),
         temperature: s.temperature,
         maxCompletionTokens: s.maxCompletionTokens,
         extraBody: s.extraBody,
@@ -341,7 +355,18 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
     .filter((x): x is AiModelProfile => Boolean(x));
 
   const target = nextProfiles.find((p) => p.id === nextActiveId);
-  if (target && ("baseUrl" in raw || "model" in raw || incomingKey || "temperature" in raw || "maxCompletionTokens" in raw || "extraBody" in raw)) {
+  if (
+    target &&
+    (
+      "baseUrl" in raw ||
+      "model" in raw ||
+      incomingKey ||
+      "temperature" in raw ||
+      "maxCompletionTokens" in raw ||
+      "extraBody" in raw ||
+      "autoFallbackOnError" in raw
+    )
+  ) {
     if (nextBaseUrl) target.baseUrl = nextBaseUrl;
     if (nextModel) target.model = nextModel;
     if (incomingKey) target.apiKey = incomingKey;
@@ -353,6 +378,9 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
     }
     if (raw.extraBody !== undefined) {
       target.extraBody = sanitizeExtraBody(raw.extraBody);
+    }
+    if (typeof raw.autoFallbackOnError === "boolean") {
+      target.autoFallbackOnError = raw.autoFallbackOnError;
     }
   }
 
@@ -385,6 +413,10 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
     temperature: raw.temperature !== undefined ? target?.temperature : (target?.temperature ?? hydratedBase.temperature),
     maxCompletionTokens: raw.maxCompletionTokens !== undefined ? target?.maxCompletionTokens : (target?.maxCompletionTokens ?? hydratedBase.maxCompletionTokens),
     extraBody: raw.extraBody !== undefined ? target?.extraBody : (target?.extraBody ?? hydratedBase.extraBody),
+    autoFallbackOnError:
+      typeof raw.autoFallbackOnError === "boolean"
+        ? raw.autoFallbackOnError
+        : Boolean(target?.autoFallbackOnError ?? hydratedBase.autoFallbackOnError),
   });
 }
 
@@ -429,24 +461,154 @@ export function saveAiSettings(patch: Partial<AiSettings>): AiSettings {
   return next;
 }
 
+let lastAiFailover: AiFailoverNotice | null = null;
+
+export function classifyAiErrorLabel(err: string): string {
+  const s = String(err ?? "");
+  if (/HTTP 401\b|鉴权失败|unauthorized|invalid.*key/i.test(s)) return "鉴权失败 (401)";
+  if (/HTTP 403\b|无权限|额度不足|quota|arrearage|freetieronly/i.test(s)) return "无权限/额度不足 (403)";
+  if (/HTTP 404\b|不存在|model_not_found/i.test(s)) return "模型/端点不存在 (404)";
+  if (/HTTP 429\b|限流|rate_limit|limit_requests/i.test(s)) return "触发限流 (429)";
+  const m5 = /HTTP (5\d\d)\b/i.exec(s);
+  if (m5) return `服务异常 (${m5[1]})`;
+  if (/abort|timeout|超时/i.test(s)) return "请求超时";
+  if (/JSON|无效|格式/i.test(s)) return "响应格式异常";
+  return "查询异常";
+}
+
+function readProfileHealthMap(): Record<string, AiModelHealth> {
+  try {
+    const row = get<{ value: string }>("SELECT value FROM settings WHERE key = ?", PROFILE_HEALTH_KEY);
+    if (!row?.value) return {};
+    const parsed = JSON.parse(row.value) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, AiModelHealth>;
+  } catch {
+    return {};
+  }
+}
+
+function writeProfileHealthMap(map: Record<string, AiModelHealth>): void {
+  try {
+    run(
+      "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+      PROFILE_HEALTH_KEY,
+      JSON.stringify(map),
+      new Date().toISOString(),
+    );
+  } catch {
+    /* 内存或未建表测试场景下忽略持久化失败 */
+  }
+}
+
+export function getProfileHealthMap(): Record<string, AiModelHealth> {
+  return readProfileHealthMap();
+}
+
+export function markProfileError(
+  profileId: string,
+  error: string,
+  options?: { switchedAway?: boolean; at?: string },
+): void {
+  const id = String(profileId ?? "").trim();
+  if (!id) return;
+  const map = readProfileHealthMap();
+  const prev = map[id];
+  const cleanErr = briefErrorText(error, 180);
+  map[id] = {
+    status: "error",
+    label: classifyAiErrorLabel(cleanErr),
+    error: cleanErr,
+    switchedAway: Boolean(options?.switchedAway ?? prev?.switchedAway),
+    failCount: (prev?.failCount ?? 0) + 1,
+    at: options?.at || new Date().toISOString(),
+  };
+  writeProfileHealthMap(map);
+}
+
+export function clearProfileError(profileId?: string): void {
+  const id = String(profileId ?? "").trim();
+  if (!id) return;
+  const map = readProfileHealthMap();
+  if (!(id in map)) return;
+  delete map[id];
+  writeProfileHealthMap(map);
+}
+
+export function clearAllProfileHealth(): void {
+  writeProfileHealthMap({});
+}
+
+export function getLastAiFailover(): AiFailoverNotice | null {
+  return lastAiFailover ? { ...lastAiFailover, ...(lastAiFailover.failedCandidates ? { failedCandidates: [...lastAiFailover.failedCandidates] } : {}) } : null;
+}
+
+export function clearLastAiFailover(): void {
+  lastAiFailover = null;
+}
+
+export function recordAiFailoverNotice(notice: AiFailoverNotice): void {
+  lastAiFailover = {
+    ...notice,
+    ...(notice.failedCandidates ? { failedCandidates: [...notice.failedCandidates] } : {}),
+  };
+  if (notice.fromProfileId) {
+    markProfileError(notice.fromProfileId, notice.error, {
+      switchedAway: notice.switched,
+      at: notice.at,
+    });
+  }
+  if (notice.failedCandidates?.length) {
+    for (const cand of notice.failedCandidates) {
+      if (cand.profileId) {
+        markProfileError(cand.profileId, cand.error, {
+          switchedAway: true,
+          at: notice.at,
+        });
+      }
+    }
+  }
+  if (notice.switched && notice.toProfileId) {
+    clearProfileError(notice.toProfileId);
+  }
+}
+
+function noteAiQuerySuccess(profileId?: string): void {
+  if (profileId) {
+    clearProfileError(profileId);
+  }
+  if (!lastAiFailover) return;
+  // 已经触发过自动切换的提示需要保留，直到用户确认关闭或手动切模型；
+  // 仅当同一模型此前报错（未切换）而后恢复正常时自动清除旧错误提示。
+  if (!lastAiFailover.switched && (!profileId || lastAiFailover.fromProfileId === profileId)) {
+    lastAiFailover = null;
+  }
+}
+
 export function resetAiModelCooldowns(): void {
   modelCooldownUntil.clear();
 }
 
 export function toPublicProfiles(profiles: AiModelProfile[]): PublicAiModelProfile[] {
+  const healthMap = readProfileHealthMap();
   return profiles.map((p) => {
     const effKey = resolveProfileEffectiveKey(p, profiles);
     const { apiKey: _secret, ...rest } = p;
     return {
       ...rest,
+      autoFallbackOnError: Boolean(p.autoFallbackOnError),
       hasKey: Boolean(effKey),
       keyHint: effKey ? "••••" + effKey.slice(-4) : "",
+      health: healthMap[p.id] ?? null,
     };
   });
 }
 
 /** 原子切换当前使用的 AI 模型档位：校验配置与密钥、重置旧模型冷却状态并持久化。 */
-export function switchAiModelProfile(profileId: string): {
+export function switchAiModelProfile(
+  profileId: string,
+  options?: { preserveFailover?: boolean },
+): {
   ok: boolean;
   code?: "NOT_FOUND" | "MISSING_API_KEY" | "INVALID_CONFIG";
   error?: string;
@@ -470,6 +632,9 @@ export function switchAiModelProfile(profileId: string): {
     };
   }
   resetAiModelCooldowns();
+  if (!options?.preserveFailover) {
+    clearLastAiFailover();
+  }
   const saved = saveAiSettings({
     activeProfileId: target.id,
     baseUrl: target.baseUrl,
@@ -478,6 +643,7 @@ export function switchAiModelProfile(profileId: string): {
     temperature: target.temperature,
     maxCompletionTokens: target.maxCompletionTokens,
     extraBody: target.extraBody,
+    autoFallbackOnError: Boolean(target.autoFallbackOnError),
     enabled: true,
   });
   const pub = publicAiSettings(saved);
@@ -485,6 +651,67 @@ export function switchAiModelProfile(profileId: string): {
     ok: true,
     settings: pub,
     activeProfile: pub.profiles.find((p) => p.id === target.id),
+  };
+}
+
+/** 快捷修改单个模型档位的显示名称，不改动端点、密钥或其他参数。 */
+export function renameAiModelProfile(
+  profileId: string,
+  name: string,
+): {
+  ok: boolean;
+  error?: string;
+  profile?: PublicAiModelProfile;
+  settings?: ReturnType<typeof publicAiSettings>;
+} {
+  const cleanName = String(name ?? "").trim().slice(0, 60);
+  if (!cleanName) {
+    return { ok: false, error: "模型显示名称不能为空" };
+  }
+  const cur = getAiSettings();
+  const target = cur.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    return { ok: false, error: `未找到模型配置档：${profileId}` };
+  }
+  const nextProfiles = cur.profiles.map((p) =>
+    p.id === profileId ? { ...p, name: cleanName } : p,
+  );
+  const saved = saveAiSettings({ profiles: nextProfiles });
+  const pub = publicAiSettings(saved);
+  return {
+    ok: true,
+    profile: pub.profiles.find((p) => p.id === profileId),
+    settings: pub,
+  };
+}
+
+/** 快捷切换单个模型档位的「查询失败自动切换」开关，不改动其他未保存草稿字段。 */
+export function setAiModelAutoFallback(
+  profileId: string,
+  enabled: boolean,
+): {
+  ok: boolean;
+  error?: string;
+  profile?: PublicAiModelProfile;
+  settings?: ReturnType<typeof publicAiSettings>;
+} {
+  const cur = getAiSettings();
+  const target = cur.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    return { ok: false, error: `未找到模型配置档：${profileId}` };
+  }
+  const nextProfiles = cur.profiles.map((p) =>
+    p.id === profileId ? { ...p, autoFallbackOnError: Boolean(enabled) } : p,
+  );
+  const saved = saveAiSettings({
+    profiles: nextProfiles,
+    ...(cur.activeProfileId === profileId ? { autoFallbackOnError: Boolean(enabled) } : {}),
+  });
+  const pub = publicAiSettings(saved);
+  return {
+    ok: true,
+    profile: pub.profiles.find((p) => p.id === profileId),
+    settings: pub,
   };
 }
 
@@ -501,6 +728,7 @@ export function upsertAiModelProfile(input: {
   extraBody?: Record<string, unknown>;
   docUrl?: string;
   keyUrl?: string;
+  autoFallbackOnError?: boolean;
   activate?: boolean;
   shareKeyWithProvider?: boolean;
   clearApiKey?: boolean;
@@ -559,7 +787,12 @@ export function upsertAiModelProfile(input: {
 
   const effKey = resolveProfileEffectiveKey(cleaned, nextProfiles);
   const shouldActivate = Boolean(input.activate || cur.activeProfileId === id);
-  if (shouldActivate) resetAiModelCooldowns();
+  if (shouldActivate) {
+    resetAiModelCooldowns();
+    if (input.activate && cur.activeProfileId !== id) {
+      clearLastAiFailover();
+    }
+  }
 
   const nextDeletedPresetIds = (cur.deletedPresetIds ?? []).filter((x) => x !== cleaned.id);
 
@@ -575,13 +808,45 @@ export function upsertAiModelProfile(input: {
           temperature: cleaned.temperature,
           maxCompletionTokens: cleaned.maxCompletionTokens,
           extraBody: cleaned.extraBody,
+          autoFallbackOnError: Boolean(cleaned.autoFallbackOnError),
         }
       : {}),
   });
+  // 用户修改了端点、模型名或重新填写密钥后，清除该模型此前的异常标记
+  if (
+    !existing ||
+    existing.baseUrl !== cleaned.baseUrl ||
+    existing.model !== cleaned.model ||
+    (rawKey && !rawKey.startsWith("••••")) ||
+    input.clearApiKey
+  ) {
+    clearProfileError(cleaned.id);
+  }
   const pub = publicAiSettings(saved);
   return {
     ok: true,
     profile: pub.profiles.find((p) => p.id === cleaned.id),
+    settings: pub,
+  };
+}
+
+/** 手动清除某个模型档位的异常标记。 */
+export function clearAiModelProfileError(profileId: string): {
+  ok: boolean;
+  error?: string;
+  profile?: PublicAiModelProfile;
+  settings?: ReturnType<typeof publicAiSettings>;
+} {
+  const cur = getAiSettings();
+  const target = cur.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    return { ok: false, error: `未找到模型配置档：${profileId}` };
+  }
+  clearProfileError(profileId);
+  const pub = publicAiSettings(cur);
+  return {
+    ok: true,
+    profile: pub.profiles.find((p) => p.id === profileId),
     settings: pub,
   };
 }
@@ -606,6 +871,7 @@ export function deleteAiModelProfile(profileId: string): {
     ? [...new Set([...(cur.deletedPresetIds ?? []), profileId])]
     : (cur.deletedPresetIds ?? []);
 
+  clearProfileError(profileId);
   const saved = saveAiSettings({
     profiles: cur.profiles.filter((p) => p.id !== profileId),
     deletedPresetIds: nextDeletedPresetIds,
@@ -689,6 +955,8 @@ export function publicAiSettings(s = getAiSettings()) {
     temperature: s.temperature,
     maxCompletionTokens: s.maxCompletionTokens,
     extraBody: s.extraBody,
+    autoFallbackOnError: Boolean(s.autoFallbackOnError),
+    lastFailover: getLastAiFailover(),
     hasKey: Boolean(s.apiKey),
     keyHint: s.apiKey ? "••••" + s.apiKey.slice(-4) : "",
     ready: aiReady(s),
@@ -814,6 +1082,287 @@ function formatAiHttpError(status: number, errText: string, model: string): stri
   return `AI HTTP ${status} ${errText.slice(0, 120)}`;
 }
 
+function briefErrorText(err: string, maxLen = 140): string {
+  const clean = err.replace(/\s+/g, " ").trim();
+  if (!clean) return "未知错误";
+  return clean.length <= maxLen ? clean : clean.slice(0, maxLen) + "…";
+}
+
+function isDeterministicNonRetryableError(msg: string): boolean {
+  return /HTTP (401|403|404)\b|鉴权失败|无权限或额度不足|模型或端点不存在/i.test(msg);
+}
+
+/** 当前模型配置档是否启用了「查询失败自动切换」。 */
+export function isAutoFallbackEnabled(settings: AiSettings, profileId?: string): boolean {
+  const activeId = profileId || settings.activeProfileId;
+  const prof = Array.isArray(settings.profiles)
+    ? settings.profiles.find((p) => p.id === activeId)
+    : undefined;
+  if (prof && typeof prof.autoFallbackOnError === "boolean") {
+    return prof.autoFallbackOnError;
+  }
+  return Boolean(settings.autoFallbackOnError);
+}
+
+/** 判断某个模型档位是否「可用且支持查询失败自动切换」。 */
+export function isProfileAvailableForFallback(
+  profile: AiModelProfile,
+  allProfiles: AiModelProfile[],
+): boolean {
+  if (!profile.autoFallbackOnError) return false;
+  const baseUrl = String(profile.baseUrl ?? "").trim();
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) return false;
+  if (!String(profile.model ?? "").trim()) return false;
+  const effKey = resolveProfileEffectiveKey(profile, allProfiles);
+  return Boolean(effKey);
+}
+
+/**
+ * 筛选可自动切换的备用模型列表：
+ * - 若当前模型未启用「查询失败自动切换」，直接返回空数组（禁止自动切换）；
+ * - 若已启用，则仅返回「非当前模型、未尝试过、已启用该选项且配置可用（含有效 API Key）」的模型档位。
+ */
+export function selectAutoFallbackProfiles(
+  settings: AiSettings,
+  currentProfileId?: string,
+  excludedProfileIds?: ReadonlySet<string>,
+): AiModelProfile[] {
+  const activeId = currentProfileId || settings.activeProfileId;
+  if (!isAutoFallbackEnabled(settings, activeId)) return [];
+  const profiles = Array.isArray(settings.profiles) ? settings.profiles : [];
+  const eligible = profiles.filter((p) => {
+    if (p.id === activeId) return false;
+    if (excludedProfileIds?.has(p.id)) return false;
+    return isProfileAvailableForFallback(p, profiles);
+  });
+  // 优先尝试近期健康的备用模型，曾触发异常的模型排到后面作为兜底（如临时 429 恢复后仍可兜底）
+  const healthMap = readProfileHealthMap();
+  const healthy: AiModelProfile[] = [];
+  const degraded: AiModelProfile[] = [];
+  for (const p of eligible) {
+    if (healthMap[p.id]) degraded.push(p);
+    else healthy.push(p);
+  }
+  return [...healthy, ...degraded];
+}
+
+/** 基于指定模型档位构造运行时 AiSettings（自动解析同平台共享 Key）。 */
+export function buildSettingsForProfile(base: AiSettings, profile: AiModelProfile): AiSettings {
+  const profiles = Array.isArray(base.profiles) ? base.profiles : [];
+  const effKey = resolveProfileEffectiveKey(profile, profiles);
+  return {
+    ...base,
+    activeProfileId: profile.id,
+    baseUrl: profile.baseUrl,
+    model: profile.model,
+    apiKey: effKey,
+    temperature: profile.temperature,
+    maxCompletionTokens: profile.maxCompletionTokens,
+    extraBody: profile.extraBody,
+    autoFallbackOnError: Boolean(profile.autoFallbackOnError),
+  };
+}
+
+function resolveProfileIdentity(settings: AiSettings, profileId?: string): { id: string; name: string; model: string } {
+  const id = profileId || settings.activeProfileId || "";
+  const prof = Array.isArray(settings.profiles) ? settings.profiles.find((p) => p.id === id) : undefined;
+  return {
+    id,
+    name: prof?.name || settings.model || id || "当前模型",
+    model: prof?.model || settings.model || "",
+  };
+}
+
+function buildFailoverNotice(params: {
+  status: AiFailoverNotice["status"];
+  autoFallbackEnabled: boolean;
+  from: { id: string; name: string; model: string };
+  to?: AiModelProfile | null;
+  error: string;
+  failedCandidates?: AiFailoverCandidateFailure[];
+}): AiFailoverNotice {
+  const errShort = briefErrorText(params.error);
+  const at = new Date().toISOString();
+  if (params.status === "switched" && params.to) {
+    return {
+      status: "switched",
+      switched: true,
+      autoFallbackEnabled: true,
+      fromProfileId: params.from.id,
+      fromProfileName: params.from.name,
+      fromModel: params.from.model,
+      toProfileId: params.to.id,
+      toProfileName: params.to.name,
+      toModel: params.to.model,
+      error: errShort,
+      message: `原模型「${params.from.name}」查询异常（${errShort}），已自动切换至「${params.to.name}」（${params.to.model}）继续处理。`,
+      ...(params.failedCandidates?.length ? { failedCandidates: params.failedCandidates } : {}),
+      at,
+    };
+  }
+  if (params.status === "no_candidate") {
+    return {
+      status: "no_candidate",
+      switched: false,
+      autoFallbackEnabled: true,
+      fromProfileId: params.from.id,
+      fromProfileName: params.from.name,
+      fromModel: params.from.model,
+      error: errShort,
+      message: `模型「${params.from.name}」查询异常（${errShort}）；已开启「查询失败自动切换」，但没有其他可用且支持该选项的模型，已保留当前模型。`,
+      at,
+    };
+  }
+  if (params.status === "all_failed") {
+    const triedNames = (params.failedCandidates ?? []).map((c) => `「${c.profileName}」`).join("、");
+    return {
+      status: "all_failed",
+      switched: false,
+      autoFallbackEnabled: true,
+      fromProfileId: params.from.id,
+      fromProfileName: params.from.name,
+      fromModel: params.from.model,
+      error: errShort,
+      message: `模型「${params.from.name}」查询异常（${errShort}）；已尝试自动切换至 ${triedNames || "备用模型"} 均失败，无可用替代模型，已保留当前模型。`,
+      ...(params.failedCandidates?.length ? { failedCandidates: params.failedCandidates } : {}),
+      at,
+    };
+  }
+  return {
+    status: "disabled_error",
+    switched: false,
+    autoFallbackEnabled: false,
+    fromProfileId: params.from.id,
+    fromProfileName: params.from.name,
+    fromModel: params.from.model,
+    error: errShort,
+    message: `模型「${params.from.name}」查询失败：${errShort}（未开启「查询失败自动切换」，已保留当前模型）`,
+    at,
+  };
+}
+
+function persistAutoFallbackSwitch(candidate: AiModelProfile): boolean {
+  try {
+    const persisted = getAiSettings();
+    if (!persisted.profiles.some((p) => p.id === candidate.id)) return false;
+    const res = switchAiModelProfile(candidate.id, { preserveFailover: true });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 通用单次 AI 查询自动切换执行器：
+ * - 当前模型正常返回则直接返回；
+ * - 若查询报错：
+ *   1. 未开启「查询失败自动切换」→ 不切换，抛出带明确中文说明的错误；
+ *   2. 已开启 → 仅尝试「可用且支持该选项」的其他模型；若命中可用模型则持久化切换并返回成功结果与切换通知；
+ *      若没有可切换模型或候选均失败，则保留原模型并抛出明确错误。
+ */
+export async function executeWithProfileFallback<T>(options: {
+  settings: AiSettings;
+  profileId?: string;
+  persistSwitch?: boolean;
+  recordNotice?: boolean;
+  onFailover?: (notice: AiFailoverNotice) => void;
+  run: (targetSettings: AiSettings, profile: AiModelProfile | null) => Promise<T>;
+}): Promise<{
+  result: T;
+  settings: AiSettings;
+  profile: AiModelProfile | null;
+  failover: AiFailoverNotice | null;
+}> {
+  const base = options.settings;
+  const currentId = options.profileId || base.activeProfileId;
+  const currentProfile = Array.isArray(base.profiles)
+    ? (base.profiles.find((p) => p.id === currentId) ?? null)
+    : null;
+  const shouldPersist = options.persistSwitch !== false;
+  const shouldRecord = options.recordNotice !== false;
+
+  try {
+    const result = await options.run(base, currentProfile);
+    if (shouldRecord) noteAiQuerySuccess(currentId);
+    return { result, settings: base, profile: currentProfile, failover: null };
+  } catch (primaryErr) {
+    const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+    const from = resolveProfileIdentity(base, currentId);
+    const enabled = isAutoFallbackEnabled(base, currentId);
+
+    if (!enabled) {
+      const notice = buildFailoverNotice({
+        status: "disabled_error",
+        autoFallbackEnabled: false,
+        from,
+        error: primaryMsg,
+      });
+      if (shouldRecord) recordAiFailoverNotice(notice);
+      options.onFailover?.(notice);
+      const err = new Error(notice.message) as Error & { failover?: AiFailoverNotice };
+      err.failover = notice;
+      throw err;
+    }
+
+    const candidates = selectAutoFallbackProfiles(base, currentId);
+    if (!candidates.length) {
+      const notice = buildFailoverNotice({
+        status: "no_candidate",
+        autoFallbackEnabled: true,
+        from,
+        error: primaryMsg,
+      });
+      if (shouldRecord) recordAiFailoverNotice(notice);
+      options.onFailover?.(notice);
+      const err = new Error(notice.message) as Error & { failover?: AiFailoverNotice };
+      err.failover = notice;
+      throw err;
+    }
+
+    const failedCandidates: AiFailoverCandidateFailure[] = [];
+    for (const candidate of candidates) {
+      const candSettings = buildSettingsForProfile(base, candidate);
+      try {
+        const result = await options.run(candSettings, candidate);
+        if (shouldPersist) persistAutoFallbackSwitch(candidate);
+        const notice = buildFailoverNotice({
+          status: "switched",
+          autoFallbackEnabled: true,
+          from,
+          to: candidate,
+          error: primaryMsg,
+          failedCandidates,
+        });
+        if (shouldRecord) recordAiFailoverNotice(notice);
+        options.onFailover?.(notice);
+        console.warn(`[ai] ${notice.message}`);
+        return { result, settings: candSettings, profile: candidate, failover: notice };
+      } catch (candErr) {
+        const candMsg = candErr instanceof Error ? candErr.message : String(candErr);
+        failedCandidates.push({
+          profileId: candidate.id,
+          profileName: candidate.name,
+          model: candidate.model,
+          error: briefErrorText(candMsg, 100),
+        });
+      }
+    }
+
+    const notice = buildFailoverNotice({
+      status: "all_failed",
+      autoFallbackEnabled: true,
+      from,
+      error: primaryMsg,
+      failedCandidates,
+    });
+    if (shouldRecord) recordAiFailoverNotice(notice);
+    options.onFailover?.(notice);
+    const err = new Error(notice.message) as Error & { failover?: AiFailoverNotice };
+    err.failover = notice;
+    throw err;
+  }
+}
+
 async function callOnce(
   payload: { index: number; title: string; summary: string }[],
   s: AiSettings,
@@ -821,7 +1370,9 @@ async function callOnce(
 ): Promise<CallResult> {
   const endpoint = s.baseUrl.replace(/\/+$/, "") + "/chat/completions";
   const timeoutMs = s.timeoutSec * 1000;
-  const candidates = getCandidateModels(s.model);
+  const allowIntraModelSwitch = isAutoFallbackEnabled(s);
+  const allCandidates = getCandidateModels(s.model);
+  const candidates = allowIntraModelSwitch ? allCandidates : allCandidates.slice(0, 1);
   if (!candidates.length) throw new Error("未配置 AI 模型名称");
 
   let lastError: Error | null = null;
@@ -853,7 +1404,7 @@ async function callOnce(
       const ttfb = Date.now() - t0;
       if (!res.ok) {
         const errText = (await res.text()).slice(0, 240);
-        const shouldFailover = markModelCooldown(activeModel, res.status, errText);
+        const shouldFailover = allowIntraModelSwitch && markModelCooldown(activeModel, res.status, errText);
         if (shouldFailover && i < candidates.length - 1) {
           console.warn(
             `[ai] 模型 ${activeModel} 额度耗尽或限流 (HTTP ${res.status})，自动切换至 ${candidates[i + 1]}`,
@@ -882,7 +1433,11 @@ async function callOnce(
       return { map, ttfbMs: ttfb };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      if (i < candidates.length - 1 && /HTTP (403|429|404)|FreeTierOnly|AllocationQuota/i.test(lastError.message)) {
+      if (
+        allowIntraModelSwitch &&
+        i < candidates.length - 1 &&
+        /HTTP (403|429|404)|FreeTierOnly|AllocationQuota/i.test(lastError.message)
+      ) {
         continue;
       }
       throw lastError;
@@ -900,41 +1455,53 @@ export async function runLearnedDigestDistillation(): Promise<{
   error?: string;
   version?: number;
   rules?: string[];
+  failover?: AiFailoverNotice | null;
 }> {
   const s = getAiSettings();
   if (!aiReady(s) || !s.apiKey) {
     return { ok: false, error: "当前 AI 模型未配置就绪，无法执行经验总结" };
   }
-  const endpoint = s.baseUrl.replace(/\/+$/, "") + "/chat/completions";
-  const activeModel = getCandidateModels(s.model)[0] ?? s.model;
-  return distillLearnedDigestWithModel(async (prompt) => {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), Math.max(s.timeoutSec * 1000, 20_000));
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: "Bearer " + s.apiKey,
-        },
-        body: JSON.stringify({
-          model: activeModel,
-          temperature: 0.1,
-          ...buildExtraProviderParams(s.baseUrl, activeModel, s.extraBody, Math.min(s.maxCompletionTokens ?? 1024, 1024)),
-          messages: [{ role: "user", content: prompt }],
-        }),
-        signal: ac.signal,
-      });
-      if (!res.ok) {
-        const errText = (await res.text()).slice(0, 200);
-        throw new Error(formatAiHttpError(res.status, errText, activeModel));
-      }
-      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      return { text: data.choices?.[0]?.message?.content ?? "", model: activeModel };
-    } finally {
-      clearTimeout(timer);
-    }
+  let failover: AiFailoverNotice | null = null;
+  const res = await distillLearnedDigestWithModel(async (prompt) => {
+    const out = await executeWithProfileFallback({
+      settings: s,
+      onFailover: (notice) => {
+        failover = notice;
+      },
+      run: async (target) => {
+        const endpoint = target.baseUrl.replace(/\/+$/, "") + "/chat/completions";
+        const activeModel = getCandidateModels(target.model)[0] ?? target.model;
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), Math.max(target.timeoutSec * 1000, 20_000));
+        try {
+          const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer " + target.apiKey,
+            },
+            body: JSON.stringify({
+              model: activeModel,
+              temperature: 0.1,
+              ...buildExtraProviderParams(target.baseUrl, activeModel, target.extraBody, Math.min(target.maxCompletionTokens ?? 1024, 1024)),
+              messages: [{ role: "user", content: prompt }],
+            }),
+            signal: ac.signal,
+          });
+          if (!response.ok) {
+            const errText = (await response.text()).slice(0, 200);
+            throw new Error(formatAiHttpError(response.status, errText, activeModel));
+          }
+          const data = (await response.json()) as { choices?: { message?: { content?: string } }[] };
+          return { text: data.choices?.[0]?.message?.content ?? "", model: activeModel };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    });
+    return out.result;
   });
+  return { ...res, ...(failover ? { failover } : {}) };
 }
 
 export type ReviewBatchEvent = {
@@ -944,6 +1511,17 @@ export type ReviewBatchEvent = {
   verdicts: Map<number, AiVerdict> | null;
   ttfbMs: number | null;
   error?: string;
+  model?: string;
+  failover?: AiFailoverNotice | null;
+};
+
+export type ReviewItemsHooks = {
+  onBatch?: (ev: ReviewBatchEvent) => void;
+  onFailover?: (notice: AiFailoverNotice) => void;
+  /** 自动切换成功后是否持久化切换当前生效模型（默认 true） */
+  persistSwitch?: boolean;
+  /** 是否记录到全局最近切换/失败提示（默认 true） */
+  recordFailover?: boolean;
 };
 
 function aiSummaryExcerpt(it: { summary?: string | null; content?: string | null }): string {
@@ -955,23 +1533,34 @@ function aiSummaryExcerpt(it: { summary?: string | null; content?: string | null
 /**
  * 送审并返回 index → verdict 的映射。未启用或全部失败返回 null。
  * 条目多于 maxItems 时按 maxItems 截断送审，按 batchSize / concurrency 并发执行。
+ * 支持单模型「查询失败自动切换」：仅当当前模型开启该选项时，自动寻找其他可用且同样开启该选项的模型继续处理。
  */
 export async function reviewItems(
   items: RawItem[],
   settings?: AiSettings,
-  hooks?: { onBatch?: (ev: ReviewBatchEvent) => void },
+  hooks?: ReviewItemsHooks,
 ): Promise<Map<number, AiVerdict> | null> {
-  const s = settings ?? getAiSettings();
-  if (!aiReady(s) || !items.length) return null;
+  const baseSettings = settings ?? getAiSettings();
+  if (!aiReady(baseSettings) || !items.length) return null;
 
-  const total = Math.min(items.length, s.maxItems);
+  const shouldPersist = hooks?.persistSwitch !== false;
+  const shouldRecord = hooks?.recordFailover !== false;
+
+  const total = Math.min(items.length, baseSettings.maxItems);
   const merged = new Map<number, AiVerdict>();
   let ok = 0;
 
+  let currentSettings: AiSettings = baseSettings;
+  let currentProfileId = baseSettings.activeProfileId;
+  const triedProfileIds = new Set<string>(currentProfileId ? [currentProfileId] : []);
+  let failoverLock: Promise<void> | null = null;
+  let latestFailoverNotice: AiFailoverNotice | null = null;
+  let failoverExhaustedForProfileId: string | null = null;
+
   type Job = { start: number; chunk: RawItem[]; payload: { index: number; title: string; summary: string }[] };
   const jobs: Job[] = [];
-  for (let start = 0; start < total; start += s.batchSize) {
-    const chunk = items.slice(start, Math.min(start + s.batchSize, total));
+  for (let start = 0; start < total; start += baseSettings.batchSize) {
+    const chunk = items.slice(start, Math.min(start + baseSettings.batchSize, total));
     jobs.push({
       start,
       chunk,
@@ -982,6 +1571,30 @@ export async function reviewItems(
       })),
     });
   }
+
+  const callWithSingleRetry = async (
+    payload: { index: number; title: string; summary: string }[],
+    targetSettings: AiSettings,
+    batchContext: BatchPromptContext,
+    jobStart: number,
+  ): Promise<CallResult> => {
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await callOnce(payload, targetSettings, batchContext);
+      } catch (err) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        lastError = errorObj;
+        if (attempt === 0 && !isDeterministicNonRetryableError(errorObj.message)) {
+          console.log(`[ai] 重试 n=${payload.length} idx=${jobStart}：${errorObj.message.slice(0, 60)}`);
+          continue;
+        }
+        console.log(`[ai] 放弃 n=${payload.length} idx=${jobStart}：${errorObj.message.slice(0, 60)}`);
+        break;
+      }
+    }
+    throw lastError ?? new Error("AI 查询失败");
+  };
 
   const runJob = async (job: Job): Promise<CallResult | null> => {
     const priceHint = buildPriceContextForBatch(
@@ -998,41 +1611,206 @@ export async function reviewItems(
       categories: [...new Set(job.chunk.map((it) => String((it as { category?: string | null }).category ?? "")).filter(Boolean))],
       ...(priceHint ? { priceHint } : {}),
     };
-    let lastErr: string | undefined;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+
+    for (let hop = 0; hop < 3; hop += 1) {
+      const usedSettings = currentSettings;
+      const usedProfileId = currentProfileId;
+
       try {
-        const res = await callOnce(job.payload, s, batchContext);
+        const res = await callWithSingleRetry(job.payload, usedSettings, batchContext, job.start);
+        if (shouldRecord) noteAiQuerySuccess(usedProfileId);
         hooks?.onBatch?.({
           start: job.start,
           count: job.chunk.length,
           items: job.chunk,
           verdicts: res.map,
           ttfbMs: res.ttfbMs,
+          model: usedSettings.model,
         });
         return res;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        lastErr = msg;
-        if (attempt === 0) {
-          console.log(`[ai] 重试 n=${job.payload.length} idx=${job.start}：${msg.slice(0, 60)}`);
+        const primaryMsg = err instanceof Error ? err.message : String(err);
+
+        // 并发批次中已有其他批次完成切换时，直接用新模型续跑当前批次
+        if (currentProfileId !== usedProfileId) {
           continue;
         }
-        console.log(`[ai] 放弃 n=${job.payload.length} idx=${job.start}：${msg.slice(0, 60)}`);
+
+        const autoEnabled = isAutoFallbackEnabled(usedSettings, usedProfileId);
+        if (!autoEnabled) {
+          const notice = buildFailoverNotice({
+            status: "disabled_error",
+            autoFallbackEnabled: false,
+            from: resolveProfileIdentity(usedSettings, usedProfileId),
+            error: primaryMsg,
+          });
+          latestFailoverNotice = notice;
+          if (shouldRecord) recordAiFailoverNotice(notice);
+          hooks?.onFailover?.(notice);
+          hooks?.onBatch?.({
+            start: job.start,
+            count: job.chunk.length,
+            items: job.chunk,
+            verdicts: null,
+            ttfbMs: null,
+            error: notice.message,
+            model: usedSettings.model,
+            failover: notice,
+          });
+          return null;
+        }
+
+        // 若另一个并发批次已经在寻找备用模型，等待其完成
+        if (failoverLock) {
+          await failoverLock;
+          if (currentProfileId !== usedProfileId) {
+            continue;
+          }
+          const errMsg = latestFailoverNotice?.message ?? primaryMsg;
+          hooks?.onBatch?.({
+            start: job.start,
+            count: job.chunk.length,
+            items: job.chunk,
+            verdicts: null,
+            ttfbMs: null,
+            error: errMsg,
+            model: usedSettings.model,
+            failover: latestFailoverNotice,
+          });
+          return null;
+        }
+
+        if (failoverExhaustedForProfileId === usedProfileId && latestFailoverNotice) {
+          hooks?.onBatch?.({
+            start: job.start,
+            count: job.chunk.length,
+            items: job.chunk,
+            verdicts: null,
+            ttfbMs: null,
+            error: latestFailoverNotice.message,
+            model: usedSettings.model,
+            failover: latestFailoverNotice,
+          });
+          return null;
+        }
+
+        let switchedRes: CallResult | null = null;
+        let switchedNotice: AiFailoverNotice | null = null;
+        let resolvedNotice: AiFailoverNotice | null = null;
+
+        let releaseLock!: () => void;
+        failoverLock = new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+
+        try {
+          if (currentProfileId === usedProfileId) {
+            const from = resolveProfileIdentity(usedSettings, usedProfileId);
+            const candidates = selectAutoFallbackProfiles(currentSettings, usedProfileId, triedProfileIds);
+            if (!candidates.length) {
+              resolvedNotice = buildFailoverNotice({
+                status: "no_candidate",
+                autoFallbackEnabled: true,
+                from,
+                error: primaryMsg,
+              });
+              failoverExhaustedForProfileId = usedProfileId;
+              latestFailoverNotice = resolvedNotice;
+              if (shouldRecord) recordAiFailoverNotice(resolvedNotice);
+              hooks?.onFailover?.(resolvedNotice);
+            } else {
+              const failedCandidates: AiFailoverCandidateFailure[] = [];
+              for (const candidate of candidates) {
+                const candSettings = buildSettingsForProfile(currentSettings, candidate);
+                try {
+                  const candRes = await callOnce(job.payload, candSettings, batchContext);
+                  currentSettings = candSettings;
+                  currentProfileId = candidate.id;
+                  triedProfileIds.add(candidate.id);
+                  failoverExhaustedForProfileId = null;
+                  if (shouldPersist) persistAutoFallbackSwitch(candidate);
+                  switchedNotice = buildFailoverNotice({
+                    status: "switched",
+                    autoFallbackEnabled: true,
+                    from,
+                    to: candidate,
+                    error: primaryMsg,
+                    failedCandidates,
+                  });
+                  latestFailoverNotice = switchedNotice;
+                  if (shouldRecord) recordAiFailoverNotice(switchedNotice);
+                  hooks?.onFailover?.(switchedNotice);
+                  console.warn(`[ai] ${switchedNotice.message}`);
+                  switchedRes = candRes;
+                  break;
+                } catch (candErr) {
+                  const candMsg = candErr instanceof Error ? candErr.message : String(candErr);
+                  triedProfileIds.add(candidate.id);
+                  failedCandidates.push({
+                    profileId: candidate.id,
+                    profileName: candidate.name,
+                    model: candidate.model,
+                    error: briefErrorText(candMsg, 100),
+                  });
+                }
+              }
+
+              if (!switchedRes) {
+                resolvedNotice = buildFailoverNotice({
+                  status: "all_failed",
+                  autoFallbackEnabled: true,
+                  from,
+                  error: primaryMsg,
+                  failedCandidates,
+                });
+                failoverExhaustedForProfileId = usedProfileId;
+                latestFailoverNotice = resolvedNotice;
+                if (shouldRecord) recordAiFailoverNotice(resolvedNotice);
+                hooks?.onFailover?.(resolvedNotice);
+              }
+            }
+          }
+        } finally {
+          failoverLock = null;
+          releaseLock();
+        }
+
+        if (switchedRes) {
+          hooks?.onBatch?.({
+            start: job.start,
+            count: job.chunk.length,
+            items: job.chunk,
+            verdicts: switchedRes.map,
+            ttfbMs: switchedRes.ttfbMs,
+            model: currentSettings.model,
+            failover: switchedNotice,
+          });
+          return switchedRes;
+        }
+
+        if (currentProfileId !== usedProfileId) {
+          continue;
+        }
+
+        const failNotice = resolvedNotice ?? latestFailoverNotice;
+        hooks?.onBatch?.({
+          start: job.start,
+          count: job.chunk.length,
+          items: job.chunk,
+          verdicts: null,
+          ttfbMs: null,
+          error: failNotice?.message ?? primaryMsg,
+          model: usedSettings.model,
+          failover: failNotice,
+        });
+        return null;
       }
     }
-    hooks?.onBatch?.({
-      start: job.start,
-      count: job.chunk.length,
-      items: job.chunk,
-      verdicts: null,
-      ttfbMs: null,
-      error: lastErr,
-    });
     return null;
   };
 
-  for (let i = 0; i < jobs.length; i += s.concurrency) {
-    const wave = jobs.slice(i, i + s.concurrency);
+  for (let i = 0; i < jobs.length; i += baseSettings.concurrency) {
+    const wave = jobs.slice(i, i + baseSettings.concurrency);
     const results = await Promise.all(wave.map(runJob));
     for (const res of results) {
       if (!res) continue;
@@ -1044,7 +1822,7 @@ export async function reviewItems(
   return ok > 0 ? merged : null;
 }
 
-/** 连通性测试：支持传入表单草稿直接测试（无需先保存），返回完整判定维度与耗时。 */
+/** 连通性测试：支持传入表单草稿直接测试（无需先保存），返回完整判定维度、耗时与自动切换状态。 */
 export async function testAiConnection(
   draft?: Partial<AiSettings> & { profileId?: string },
 ): Promise<{
@@ -1053,21 +1831,78 @@ export async function testAiConnection(
   model: string;
   results: { title: string; keep: boolean; kind: string; category: string; obtain: string; quality: number | null; reason: string }[];
   error?: string;
+  failover?: AiFailoverNotice | null;
+  switched?: boolean;
+  activeProfile?: PublicAiModelProfile;
+  settings?: ReturnType<typeof publicAiSettings>;
 }> {
   const cur = getAiSettings();
-  const draftProfile = draft?.profileId ? cur.profiles.find((p) => p.id === draft.profileId) : undefined;
+  const draftProfile = draft?.profileId
+    ? cur.profiles.find((p) => p.id === draft.profileId)
+    : cur.profiles.find((p) => p.id === cur.activeProfileId);
+  const targetProfileId = draftProfile?.id ?? cur.activeProfileId;
   const fallbackKey = draftProfile ? resolveProfileEffectiveKey(draftProfile, cur.profiles) : cur.apiKey;
-  const resolvedDraft: Partial<AiSettings> = {
-    ...(draft ?? {}),
-    apiKey:
-      typeof draft?.apiKey === "string" && draft.apiKey.trim() && !draft.apiKey.startsWith("••••")
-        ? draft.apiKey.trim()
-        : fallbackKey,
-  };
+  const effectiveKey =
+    typeof draft?.apiKey === "string" && draft.apiKey.trim() && !draft.apiKey.startsWith("••••")
+      ? draft.apiKey.trim()
+      : fallbackKey;
+  const nextBaseUrl =
+    typeof draft?.baseUrl === "string" && draft.baseUrl.trim()
+      ? draft.baseUrl.trim().replace(/\/+$/, "")
+      : (draftProfile?.baseUrl ?? cur.baseUrl);
+  const nextModel =
+    typeof draft?.model === "string" && draft.model.trim()
+      ? draft.model.trim()
+      : (draftProfile?.model ?? cur.model);
+  const nextTemp =
+    draft?.temperature !== undefined && Number.isFinite(Number(draft.temperature))
+      ? Math.min(Math.max(Number(draft.temperature), 0), 2)
+      : (draftProfile?.temperature ?? cur.temperature);
+  const nextMaxTokens =
+    draft?.maxCompletionTokens !== undefined && Number.isFinite(Number(draft.maxCompletionTokens))
+      ? (Number(draft.maxCompletionTokens) > 0 ? Math.round(Number(draft.maxCompletionTokens)) : undefined)
+      : (draftProfile?.maxCompletionTokens ?? cur.maxCompletionTokens);
+  const nextExtraBody =
+    draft?.extraBody !== undefined ? sanitizeExtraBody(draft.extraBody) : (draftProfile?.extraBody ?? cur.extraBody);
+  const nextAutoFallback =
+    typeof draft?.autoFallbackOnError === "boolean"
+      ? draft.autoFallbackOnError
+      : Boolean(draftProfile?.autoFallbackOnError ?? cur.autoFallbackOnError);
+
+  const testProfiles = cur.profiles.map((p) =>
+    p.id === targetProfileId
+      ? {
+          ...p,
+          baseUrl: nextBaseUrl || p.baseUrl,
+          model: nextModel || p.model,
+          apiKey: effectiveKey || p.apiKey,
+          ...(nextTemp !== undefined ? { temperature: nextTemp } : {}),
+          ...(nextMaxTokens !== undefined ? { maxCompletionTokens: nextMaxTokens } : {}),
+          ...(nextExtraBody ? { extraBody: nextExtraBody } : {}),
+          autoFallbackOnError: nextAutoFallback,
+        }
+      : p,
+  );
+
   const s: AiSettings = {
-    ...normalizeSettings(resolvedDraft, cur),
+    ...cur,
     enabled: true, // 测试接口允许在开启总开关前先验证连通性
+    activeProfileId: targetProfileId,
+    profiles: testProfiles,
+    baseUrl: nextBaseUrl,
+    model: nextModel,
+    apiKey: effectiveKey,
+    temperature: nextTemp,
+    maxCompletionTokens: nextMaxTokens,
+    extraBody: nextExtraBody,
+    autoFallbackOnError: nextAutoFallback,
+    timeoutSec: numOr(draft?.timeoutSec, cur.timeoutSec, 5, 60),
+    extraPrompt: typeof draft?.extraPrompt === "string" ? draft.extraPrompt : cur.extraPrompt,
+    systemPrompt: typeof draft?.systemPrompt === "string" ? draft.systemPrompt : cur.systemPrompt,
+    learnFromFeedback: typeof draft?.learnFromFeedback === "boolean" ? draft.learnFromFeedback : cur.learnFromFeedback,
+    feedbackLimit: numOr(draft?.feedbackLimit, cur.feedbackLimit, 1, 15),
   };
+
   if (!s.baseUrl || !s.model) {
     return { ok: false, ms: 0, model: s.model, results: [], error: "请先填写 API 端点与模型名" };
   }
@@ -1090,9 +1925,18 @@ export async function testAiConnection(
     total: samples.length,
     totalBatches: Math.ceil(samples.length / s.batchSize),
   });
+  let lastBatchErr: string | undefined;
+  let failover: AiFailoverNotice | null = null;
+  let actualModel = s.model;
+
   try {
     const map = await reviewItems(samples, s, {
+      onFailover: (notice) => {
+        failover = notice;
+      },
       onBatch: (ev) => {
+        if (ev.error) lastBatchErr = ev.error;
+        if (ev.model && ev.verdicts) actualModel = ev.model;
         let kept = 0;
         let rejected = 0;
         const events = [];
@@ -1122,15 +1966,27 @@ export async function testAiConnection(
       },
     });
     const ms = Date.now() - t0;
+    const notice = failover as AiFailoverNotice | null;
     if (!map) {
-      finishAiJob(jobId, { error: "模型未返回有效结论" });
-      return { ok: false, ms, model: s.model, results: [], error: "模型未返回有效结论（请检查端点/Key/模型名或超时设置）" };
+      const errMsg = notice?.message || lastBatchErr || "模型未返回有效结论（请检查端点/Key/模型名或超时设置）";
+      finishAiJob(jobId, { error: errMsg });
+      return {
+        ok: false,
+        ms,
+        model: s.model,
+        results: [],
+        error: errMsg,
+        ...(notice ? { failover: notice } : {}),
+        switched: false,
+      };
     }
     finishAiJob(jobId);
+    const switched = Boolean(notice?.switched);
+    const latestPub = switched ? publicAiSettings() : undefined;
     return {
       ok: true,
       ms,
-      model: s.model,
+      model: notice?.toModel || actualModel || s.model,
       results: samples.map((it, i) => {
         const v = map.get(i);
         const keep = v?.keep ?? false;
@@ -1145,6 +2001,14 @@ export async function testAiConnection(
           reason: v?.reason ?? "（无结论）",
         };
       }),
+      ...(notice ? { failover: notice } : {}),
+      switched,
+      ...(latestPub
+        ? {
+            settings: latestPub,
+            activeProfile: latestPub.profiles.find((p) => p.id === latestPub.activeProfileId),
+          }
+        : {}),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1155,6 +2019,8 @@ export async function testAiConnection(
       model: s.model,
       results: [],
       error: msg,
+      ...(failover ? { failover } : {}),
+      switched: false,
     };
   }
 }

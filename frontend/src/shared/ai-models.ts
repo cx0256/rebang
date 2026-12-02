@@ -21,6 +21,8 @@ export type AiModelPreset = {
   extraBody?: Record<string, unknown>;
   docUrl?: string;
   keyUrl?: string;
+  /** 是否默认开启「查询失败自动切换」 */
+  autoFallbackOnError?: boolean;
   /** 是否默认出现在初始模型切换清单中 */
   defaultIncluded?: boolean;
 };
@@ -38,11 +40,54 @@ export type AiModelProfile = {
   docUrl?: string;
   keyUrl?: string;
   isCustom?: boolean;
+  /** 是否开启「查询失败自动切换」：启用后当前模型出错时仅会切换到同样启用该选项且可用的模型 */
+  autoFallbackOnError?: boolean;
+};
+
+export type AiModelHealth = {
+  status: "error";
+  /** 简短异常分类标签，如「触发限流 (429)」「鉴权失败 (401)」 */
+  label: string;
+  /** 最近一次错误详情 */
+  error: string;
+  /** 是否因本次异常触发了自动切换 */
+  switchedAway?: boolean;
+  /** 连续失败次数 */
+  failCount: number;
+  /** 最近一次异常时间（ISO 字符串） */
+  at: string;
 };
 
 export type PublicAiModelProfile = Omit<AiModelProfile, "apiKey"> & {
   hasKey: boolean;
   keyHint: string;
+  /** 该模型最近一次查询异常标记（成功调用、修改配置或手动清除后自动消失） */
+  health?: AiModelHealth | null;
+};
+
+export type AiFailoverStatus = "switched" | "no_candidate" | "all_failed" | "disabled_error";
+
+export type AiFailoverCandidateFailure = {
+  profileId: string;
+  profileName: string;
+  model: string;
+  error: string;
+};
+
+export type AiFailoverNotice = {
+  status: AiFailoverStatus;
+  switched: boolean;
+  autoFallbackEnabled: boolean;
+  fromProfileId: string;
+  fromProfileName: string;
+  fromModel: string;
+  toProfileId?: string;
+  toProfileName?: string;
+  toModel?: string;
+  error: string;
+  message: string;
+  failedCandidates?: AiFailoverCandidateFailure[];
+  at: string;
 };
 
 export const TELEAI_DOC_URL = "https://www.teleai.com.cn/doc/cQo5DXMRNoHECdaPasOv/hjQ3zhABy0YZFlT3o42b";

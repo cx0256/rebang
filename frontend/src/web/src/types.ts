@@ -235,9 +235,9 @@ export type PushPayload = {
 
 /* --- AI 语义审核配置 --- */
 
-import type { AiModelPreset, PublicAiModelProfile } from "../../shared/ai-models.ts";
+import type { AiFailoverNotice, AiModelHealth, AiModelPreset, PublicAiModelProfile } from "../../shared/ai-models.ts";
 
-export type { AiModelPreset, PublicAiModelProfile };
+export type { AiFailoverNotice, AiModelHealth, AiModelPreset, PublicAiModelProfile };
 
 export type AiSourceMode = "all" | "exclude" | "only";
 
@@ -253,6 +253,8 @@ export type AiSettings = {
   temperature?: number;
   maxCompletionTokens?: number;
   extraBody?: Record<string, unknown>;
+  autoFallbackOnError?: boolean;
+  lastFailover?: AiFailoverNotice | null;
   maxItems: number;
   batchSize: number;
   concurrency: number;
@@ -306,6 +308,7 @@ dedup?: {
     clusterCount: number;
     degraded?: { count: number; lastAt: string | null; lastReason: string | null };
   };
+  lastFailover?: AiFailoverNotice | null;
   telemetry?: AiTelemetry;
 };
 

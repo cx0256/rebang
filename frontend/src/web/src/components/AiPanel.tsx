@@ -14,6 +14,7 @@ import {
   History,
   KeyRound,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
@@ -23,11 +24,12 @@ import {
   Sparkles,
   Trash2,
   TrendingDown,
+  X,
   Zap,
 } from "lucide-react";
 import { KIND_LABEL, OBTAIN_LABEL, categoryLabel, timeAgo } from "../lib/sources.ts";
 import { AI_PROVIDER_LABELS, inferAiProvider } from "../../../shared/ai-models.ts";
-import type { AiLearningOverview, AiModelPreset, AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, PublicAiModelProfile, Source } from "../types.ts";
+import type { AiFailoverNotice, AiLearningOverview, AiModelPreset, AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, PublicAiModelProfile, Source } from "../types.ts";
 import { t } from "../lib/i18n.ts";
 
 const STAGE_META: Record<AiStage, { label: string; cls: string }> = {
@@ -56,6 +58,10 @@ type TestResult = {
     reason: string;
   }[];
   error?: string;
+  failover?: AiFailoverNotice | null;
+  switched?: boolean;
+  activeProfile?: PublicAiModelProfile;
+  settings?: AiSettings;
 };
 
 type BackfillMode = "pending" | "recent" | "rejected";
@@ -130,6 +136,10 @@ export function AiPanel({
     scanned: number;
     mode?: BackfillMode;
     error?: string;
+    failover?: AiFailoverNotice | null;
+    switched?: boolean;
+    activeProfile?: PublicAiModelProfile;
+    settings?: AiSettings;
   } | null>(null);
   const [showPrompt, setShowPrompt] = useState(false);
   const [showSamples, setShowSamples] = useState(false);
@@ -140,11 +150,18 @@ export function AiPanel({
   const [sampleQuery, setSampleQuery] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const [profileNameDraft, setProfileNameDraft] = useState<string>("");
+  const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null);
+  const [inlineNameDraft, setInlineNameDraft] = useState<string>("");
+  const [renamingSaving, setRenamingSaving] = useState(false);
   const [switchingProfileId, setSwitchingProfileId] = useState<string | null>(null);
+  const [togglingFallbackId, setTogglingFallbackId] = useState<string | null>(null);
+  const [clearingErrorId, setClearingErrorId] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [localFailover, setLocalFailover] = useState<AiFailoverNotice | null>(null);
+  const [dismissedFailoverAt, setDismissedFailoverAt] = useState<string | null>(null);
   const [learning, setLearning] = useState<AiLearningOverview | null>(null);
   const [distilling, setDistilling] = useState(false);
   const [showMemories, setShowMemories] = useState(false);
@@ -157,6 +174,7 @@ export function AiPanel({
     temperature: "0",
     maxCompletionTokens: "",
     extraBodyText: "",
+    autoFallbackOnError: false,
   });
 
   useEffect(() => {
@@ -198,6 +216,7 @@ export function AiPanel({
             activeProfileId: data.settings.activeProfileId,
             profiles: data.settings.profiles,
             presets: data.settings.presets,
+            lastFailover: data.settings.lastFailover,
             learnFromFeedback: data.settings.learnFromFeedback,
             preFilterEnabled: data.settings.preFilterEnabled,
             aiDedupEnabled: data.settings.aiDedupEnabled,
@@ -213,6 +232,7 @@ export function AiPanel({
     data?.settings?.enabled,
     data?.settings?.activeProfileId,
     data?.settings?.profiles,
+    data?.settings?.lastFailover,
     data?.settings?.learnFromFeedback,
     data?.settings?.preFilterEnabled,
     data?.settings?.skipFreebieSources,
@@ -225,7 +245,7 @@ export function AiPanel({
   const activeJobs = st?.telemetry?.active ?? [];
   const isLiveActive = Boolean(backfilling || testing || st?.queue?.running || activeJobs.length > 0);
 
-  // 有任务运行时 750ms 高频刷新进度与实时判定流；空闲时 5s 静默同步后台采集结果
+  // 有任务运行时 750ms 高频刷新进度与实时判定流；空闲时 5s 静默同步后台采集结果与自动切换状态
   useEffect(() => {
     if (!data) return;
     let alive = true;
@@ -233,8 +253,22 @@ export function AiPanel({
       try {
         const r = await fetch("/api/ai/live");
         if (!r.ok || !alive) return;
-        const j = (await r.json()) as { stats?: AiStats };
+        const j = (await r.json()) as {
+          stats?: AiStats;
+          activeProfileId?: string;
+          lastFailover?: AiFailoverNotice | null;
+          profiles?: PublicAiModelProfile[];
+        };
         if (j.stats && alive) setLiveStats(j.stats);
+        if (alive && j.profiles) {
+          setForm((prev) => (prev ? { ...prev, profiles: j.profiles } : prev));
+        }
+        if (alive && j.lastFailover) {
+          setLocalFailover((prev) => (!prev || j.lastFailover!.at > prev.at ? j.lastFailover! : prev));
+        }
+        if (alive && j.activeProfileId && data.settings.activeProfileId && j.activeProfileId !== data.settings.activeProfileId) {
+          reload();
+        }
       } catch {
         /* ignore */
       }
@@ -245,7 +279,7 @@ export function AiPanel({
       alive = false;
       window.clearInterval(timer);
     };
-  }, [Boolean(data), isLiveActive]);
+  }, [Boolean(data), isLiveActive, data?.settings?.activeProfileId]);
 
   // 活动任务计时器：每秒平滑更新已运行秒数
   useEffect(() => {
@@ -275,15 +309,63 @@ export function AiPanel({
   }
 
   const s = data.settings;
-  const profiles: PublicAiModelProfile[] = s.profiles ?? [];
+  const profiles: PublicAiModelProfile[] = form.profiles ?? s.profiles ?? [];
   const presets: AiModelPreset[] = s.presets ?? [];
   const effectiveSelectedId = selectedProfileId || s.activeProfileId || profiles[0]?.id || "";
   const selectedProfile = profiles.find((p) => p.id === effectiveSelectedId) ?? profiles[0] ?? null;
-  const activeProfile = profiles.find((p) => p.id === s.activeProfileId) ?? null;
+  const activeProfile = profiles.find((p) => p.id === (form.activeProfileId || s.activeProfileId)) ?? null;
+  const eligibleFallbackProfiles = profiles.filter(
+    (p) => p.id !== (activeProfile?.id ?? s.activeProfileId) && Boolean(p.autoFallbackOnError) && p.hasKey && Boolean(p.baseUrl && p.model),
+  );
   const availablePresets = presets.filter((preset) => !profiles.some((p) => p.id === preset.id));
   const total = st.kept + st.rejected + st.pending;
   const keptPct = total ? Math.round((st.kept / total) * 100) : 0;
   const enabledSources = sources.filter((src) => src.enabled);
+
+  const failoverCandidates = [localFailover, st.lastFailover ?? null, s.lastFailover ?? null].filter(
+    (x): x is AiFailoverNotice => Boolean(x),
+  );
+  failoverCandidates.sort((a, b) => (b.at || "").localeCompare(a.at || ""));
+  const rawFailover: AiFailoverNotice | null = failoverCandidates[0] ?? null;
+  const visibleFailover = rawFailover && rawFailover.at !== dismissedFailoverAt ? rawFailover : null;
+
+  function applySwitchedSettings(nextSettings: AiSettings) {
+    const nextActiveId = nextSettings.activeProfileId ?? "";
+    const nextProf = nextSettings.profiles?.find((p) => p.id === nextActiveId);
+    setSelectedProfileId(nextActiveId);
+    if (nextProf) setProfileNameDraft(nextProf.name);
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            activeProfileId: nextSettings.activeProfileId,
+            profiles: nextSettings.profiles,
+            baseUrl: nextSettings.baseUrl,
+            model: nextSettings.model,
+            apiKey: "",
+            temperature: nextSettings.temperature,
+            maxCompletionTokens: nextSettings.maxCompletionTokens,
+            extraBody: nextSettings.extraBody,
+            autoFallbackOnError: Boolean(nextSettings.autoFallbackOnError),
+            lastFailover: nextSettings.lastFailover,
+            hasKey: nextSettings.hasKey,
+            keyHint: nextSettings.keyHint,
+            ready: nextSettings.ready,
+          }
+        : { ...nextSettings },
+    );
+  }
+
+  async function dismissFailover() {
+    if (rawFailover) setDismissedFailoverAt(rawFailover.at);
+    setLocalFailover(null);
+    setLiveStats((prev) => (prev ? { ...prev, lastFailover: null } : prev));
+    try {
+      await fetch("/api/ai/failover/dismiss", { method: "POST" });
+    } catch {
+      /* ignore */
+    }
+  }
 
   function resetTransientResults() {
     setTest(null);
@@ -305,6 +387,7 @@ export function AiPanel({
             temperature: prof.temperature ?? 0,
             maxCompletionTokens: prof.maxCompletionTokens,
             extraBody: prof.extraBody,
+            autoFallbackOnError: Boolean(prof.autoFallbackOnError),
           }
         : prev,
     );
@@ -312,10 +395,142 @@ export function AiPanel({
     if (!keepError) setModelError(null);
   }
 
+  async function submitInlineRename(profileId: string) {
+    const clean = inlineNameDraft.trim();
+    if (!clean) {
+      setModelError(t("模型显示名称不能为空"));
+      return;
+    }
+    const existing = profiles.find((p) => p.id === profileId);
+    if (existing && existing.name === clean) {
+      setRenamingProfileId(null);
+      return;
+    }
+    setRenamingSaving(true);
+    setModelError(null);
+    try {
+      const r = await fetch(`/api/ai/models/${encodeURIComponent(profileId)}/name`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: clean }),
+      });
+      const j = (await r.json()) as AiPayload & { profile?: PublicAiModelProfile; error?: string };
+      if (!r.ok) {
+        const msg = j.error || t("修改模型名称失败");
+        setModelError(msg);
+        onNotify?.(msg);
+        return;
+      }
+      const nextName = j.profile?.name ?? clean;
+      if (j.settings) {
+        setForm((prev) => (prev ? { ...prev, profiles: j.settings.profiles } : { ...j.settings }));
+      }
+      if (profileId === effectiveSelectedId) {
+        setProfileNameDraft(nextName);
+      }
+      setRenamingProfileId(null);
+      reload();
+      onNotify?.(t("已将模型重命名为「{name}」", { name: nextName }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("修改模型名称失败");
+      setModelError(msg);
+      onNotify?.(msg);
+    } finally {
+      setRenamingSaving(false);
+    }
+  }
+
+  async function clearProfileErrorMark(profileId: string) {
+    setClearingErrorId(profileId);
+    try {
+      const r = await fetch(`/api/ai/models/${encodeURIComponent(profileId)}/clear-error`, { method: "POST" });
+      const j = (await r.json()) as AiPayload & { error?: string };
+      if (r.ok && j.settings) {
+        setForm((prev) => (prev ? { ...prev, profiles: j.settings.profiles } : { ...j.settings }));
+        reload();
+        onNotify?.(t("已清除模型异常标记"));
+      }
+    } finally {
+      setClearingErrorId(null);
+    }
+  }
+
+  async function refreshLiveProfiles() {
+    try {
+      const r = await fetch("/api/ai/live");
+      if (!r.ok) return;
+      const j = (await r.json()) as { profiles?: PublicAiModelProfile[] };
+      if (j.profiles) {
+        setForm((prev) => (prev ? { ...prev, profiles: j.profiles } : prev));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function toggleProfileAutoFallback(profileId: string, nextValue: boolean) {
+    setTogglingFallbackId(profileId);
+    setModelError(null);
+    setForm((prev) => {
+      if (!prev) return prev;
+      const nextProfiles = (prev.profiles ?? s.profiles ?? []).map((p) =>
+        p.id === profileId ? { ...p, autoFallbackOnError: nextValue } : p,
+      );
+      return {
+        ...prev,
+        profiles: nextProfiles,
+        ...(profileId === effectiveSelectedId ? { autoFallbackOnError: nextValue } : {}),
+      };
+    });
+    try {
+      const r = await fetch(`/api/ai/models/${encodeURIComponent(profileId)}/auto-fallback`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autoFallbackOnError: nextValue }),
+      });
+      const j = (await r.json()) as AiPayload & { profile?: PublicAiModelProfile; error?: string };
+      if (!r.ok) {
+        const msg = j.error || t("更新自动切换配置失败");
+        setModelError(msg);
+        onNotify?.(msg);
+        reload();
+        return;
+      }
+      if (j.settings) {
+        setForm((prev) =>
+          prev
+            ? {
+                ...prev,
+                profiles: j.settings.profiles,
+                ...(profileId === effectiveSelectedId
+                  ? { autoFallbackOnError: Boolean(j.profile?.autoFallbackOnError ?? nextValue) }
+                  : {}),
+              }
+            : { ...j.settings },
+        );
+      }
+      reload();
+      const targetName = j.profile?.name ?? profiles.find((p) => p.id === profileId)?.name ?? profileId;
+      onNotify?.(
+        nextValue
+          ? t("已为「{name}」开启查询失败自动切换", { name: targetName })
+          : t("已为「{name}」关闭查询失败自动切换", { name: targetName }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("更新自动切换配置失败");
+      setModelError(msg);
+      onNotify?.(msg);
+      reload();
+    } finally {
+      setTogglingFallbackId(null);
+    }
+  }
+
   async function switchToProfile(profileId: string) {
-    if (!profileId || profileId === s.activeProfileId) return;
+    if (!profileId || profileId === (form?.activeProfileId || s.activeProfileId)) return;
     setSwitchingProfileId(profileId);
     resetTransientResults();
+    setLocalFailover(null);
     try {
       const r = await fetch("/api/ai/models/switch", {
         method: "POST",
@@ -334,26 +549,7 @@ export function AiPanel({
       if (j.settings) {
         const nextActiveId = j.settings.activeProfileId ?? "";
         const nextProf = j.settings.profiles?.find((p) => p.id === nextActiveId);
-        setSelectedProfileId(nextActiveId);
-        if (nextProf) setProfileNameDraft(nextProf.name);
-        setForm((prev) =>
-          prev
-            ? {
-                ...prev,
-                activeProfileId: j.settings.activeProfileId,
-                profiles: j.settings.profiles,
-                baseUrl: j.settings.baseUrl,
-                model: j.settings.model,
-                apiKey: "",
-                temperature: j.settings.temperature,
-                maxCompletionTokens: j.settings.maxCompletionTokens,
-                extraBody: j.settings.extraBody,
-                hasKey: j.settings.hasKey,
-                keyHint: j.settings.keyHint,
-                ready: j.settings.ready,
-              }
-            : { ...j.settings },
-        );
+        applySwitchedSettings(j.settings);
         onNotify?.(t("已切换至模型：{name}", { name: nextProf?.name ?? j.settings.model }));
       }
       reload();
@@ -387,6 +583,7 @@ export function AiPanel({
           temperature: typeof form.temperature === "number" ? form.temperature : 0,
           maxCompletionTokens: form.maxCompletionTokens,
           extraBody: form.extraBody,
+          autoFallbackOnError: Boolean(form.autoFallbackOnError),
           docUrl: selectedProfile?.docUrl,
           keyUrl: selectedProfile?.keyUrl,
           isCustom: selectedProfile?.isCustom,
@@ -423,6 +620,7 @@ export function AiPanel({
                 temperature: synced?.temperature ?? j.settings.temperature,
                 maxCompletionTokens: synced?.maxCompletionTokens ?? j.settings.maxCompletionTokens,
                 extraBody: synced?.extraBody ?? j.settings.extraBody,
+                autoFallbackOnError: Boolean(synced?.autoFallbackOnError ?? j.settings.autoFallbackOnError),
                 hasKey: j.settings.hasKey,
                 keyHint: j.settings.keyHint,
                 ready: j.settings.ready,
@@ -520,6 +718,7 @@ export function AiPanel({
           temperature: Number.isFinite(tempNum) ? tempNum : 0,
           maxCompletionTokens: maxTokNum && Number.isFinite(maxTokNum) ? maxTokNum : undefined,
           extraBody: parsedExtraBody,
+          autoFallbackOnError: newModelDraft.autoFallbackOnError,
           isCustom: true,
           activate: Boolean(newModelDraft.apiKey.trim()),
         }),
@@ -540,6 +739,7 @@ export function AiPanel({
         temperature: "0",
         maxCompletionTokens: "",
         extraBodyText: "",
+        autoFallbackOnError: false,
       });
       setShowAddModel(false);
       reload();
@@ -566,8 +766,25 @@ export function AiPanel({
     setDistilling(true);
     try {
       const r = await fetch("/api/ai/learning/distill", { method: "POST" });
-      const j = (await r.json()) as { ok?: boolean; skipped?: boolean; version?: number; rules?: string[]; error?: string; overview?: AiLearningOverview };
+      const j = (await r.json()) as {
+        ok?: boolean;
+        skipped?: boolean;
+        version?: number;
+        rules?: string[];
+        error?: string;
+        overview?: AiLearningOverview;
+        failover?: AiFailoverNotice | null;
+        settings?: AiSettings;
+      };
       if (j.overview) setLearning(j.overview);
+      if (j.failover) {
+        setLocalFailover(j.failover);
+        setDismissedFailoverAt(null);
+      }
+      if (j.failover?.switched && j.settings) {
+        applySwitchedSettings(j.settings);
+        reload();
+      }
       if (!r.ok || !j.ok) {
         onNotify?.(j.error || t("经验总结失败"));
         return;
@@ -575,7 +792,11 @@ export function AiPanel({
       if (j.skipped) {
         onNotify?.(j.error || t("暂无新的纠偏记录需要总结"));
       } else {
-        onNotify?.(t("已沉淀新偏好铁律 v{v}（共 {n} 条，所有模型即时生效）", { v: j.version ?? 1, n: j.rules?.length ?? 0 }));
+        onNotify?.(
+          j.failover?.switched
+            ? j.failover.message
+            : t("已沉淀新偏好铁律 v{v}（共 {n} 条，所有模型即时生效）", { v: j.version ?? 1, n: j.rules?.length ?? 0 }),
+        );
       }
     } finally {
       setDistilling(false);
@@ -710,6 +931,7 @@ export function AiPanel({
         temperature: form?.temperature,
         maxCompletionTokens: form?.maxCompletionTokens,
         extraBody: form?.extraBody,
+        autoFallbackOnError: Boolean(form?.autoFallbackOnError),
         timeoutSec: form?.timeoutSec,
         extraPrompt: form?.extraPrompt,
         systemPrompt: form?.systemPrompt,
@@ -729,13 +951,25 @@ export function AiPanel({
         return;
       }
       setTest(j);
+      if (j.failover) {
+        setLocalFailover(j.failover);
+        setDismissedFailoverAt(null);
+      } else if (j.ok) {
+        setLocalFailover((prev) => (prev && !prev.switched ? null : prev));
+      }
+      if (j.switched && j.settings) {
+        applySwitchedSettings(j.settings);
+        reload();
+      } else {
+        void refreshLiveProfiles();
+      }
       onNotify?.(
         j.ok
-          ? t("连通正常：{model}（{ms} ms）", { model: j.model, ms: j.ms })
-          : t("连通测试失败：{err}", { err: j.error || j.model }),
+          ? j.failover?.switched
+            ? j.failover.message
+            : t("连通正常：{model}（{ms} ms）", { model: j.model, ms: j.ms })
+          : j.error || t("连通测试失败：{err}", { err: j.model }),
       );
-      // 不再 reload()：重新拉 /api/ai 只会把未保存的草稿覆盖成服务端旧值；
-      // 测试不需要改配置，统计由 /api/ai/live 轮询（活动时 750ms）自行刷新。
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : t("连通测试请求异常");
       setTest({ ok: false, ms: 0, model: form?.model ?? "", results: [], error: errMsg });
@@ -754,7 +988,22 @@ export function AiPanel({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ limit: backfillLimit, mode: backfillMode }),
       });
-      setBackfill((await r.json()) as typeof backfill);
+      const j = (await r.json()) as NonNullable<typeof backfill>;
+      setBackfill(j);
+      if (j.failover) {
+        setLocalFailover(j.failover);
+        setDismissedFailoverAt(null);
+        if (j.failover.switched) {
+          onNotify?.(j.failover.message);
+        } else if (j.error) {
+          onNotify?.(j.error);
+        }
+      } else if (j.error) {
+        onNotify?.(j.error);
+      }
+      if (j.switched && j.settings) {
+        applySwitchedSettings(j.settings);
+      }
       reload();
     } finally {
       setBackfilling(false);
@@ -809,6 +1058,70 @@ export function AiPanel({
 
   const canTest = Boolean(form.baseUrl.trim() && form.model.trim());
 
+  const failoverBannerNode = visibleFailover ? (
+    <div
+      role="status"
+      className={
+        "flex items-start justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-[12px] " +
+        (visibleFailover.switched
+          ? "border-brand-border bg-brand-subtle/60 text-ink-900"
+          : "border-alert-border bg-alert-subtle text-alert")
+      }
+    >
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+          {visibleFailover.switched ? (
+            <RefreshCw size={13} className="shrink-0 text-accent" />
+          ) : (
+            <AlertTriangle size={13} className="shrink-0 text-alert" />
+          )}
+          <span>
+            {visibleFailover.switched
+              ? t("查询失败已自动切换模型")
+              : visibleFailover.autoFallbackEnabled
+                ? t("查询失败 · 无可用切换模型（已保留当前模型）")
+                : t("当前模型查询失败（未开启自动切换）")}
+          </span>
+          {visibleFailover.at && (
+            <span className="font-mono text-[11px] font-normal text-ink-500">
+              · {timeAgo(visibleFailover.at)}
+            </span>
+          )}
+        </div>
+        <div className={visibleFailover.switched ? "text-ink-700" : "text-alert"}>
+          {visibleFailover.message}
+        </div>
+        {visibleFailover.switched && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-600">
+            <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-alert">
+              {t("原模型：{name}", { name: visibleFailover.fromProfileName })}
+            </span>
+            <span>→</span>
+            <span className="rounded bg-deal-subtle px-1.5 py-0.5 font-mono font-medium text-deal">
+              {t("当前生效：{name} ({model})", {
+                name: visibleFailover.toProfileName ?? visibleFailover.toModel ?? "",
+                model: visibleFailover.toModel ?? "",
+              })}
+            </span>
+          </div>
+        )}
+        {visibleFailover.failedCandidates && visibleFailover.failedCandidates.length > 0 && (
+          <div className="text-[11px] text-ink-500">
+            {t("已跳过异常候选：")}
+            {visibleFailover.failedCandidates.map((c) => `${c.profileName}（${c.error}）`).join("；")}
+          </div>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => void dismissFailover()}
+        className="shrink-0 text-[11px] underline opacity-80 hover:opacity-100"
+      >
+        {t("关闭")}
+      </button>
+    </div>
+  ) : null;
+
   const testResultNode = testing ? (
     <div className="flex items-center gap-2 rounded-lg border border-brand-border bg-brand-subtle/40 px-3 py-2 text-[12px] text-accent">
       <Loader2 size={13} className="animate-spin shrink-0" />
@@ -825,7 +1138,7 @@ export function AiPanel({
         <div className="flex flex-wrap items-center gap-2">
           {test.ok ? <CircleCheck size={13} className="text-deal" /> : <CircleX size={13} className="text-alert" />}
           <span>
-            {test.ok ? t("连通正常") : t("调用失败")} · {test.model} · {test.ms} ms
+            {test.ok ? (test.failover?.switched ? t("已自动切换并连通") : t("连通正常")) : t("调用失败")} · {test.model} · {test.ms} ms
           </span>
           {test.error && <span className="font-normal text-alert">{test.error}</span>}
         </div>
@@ -837,6 +1150,11 @@ export function AiPanel({
           {t("收起")}
         </button>
       </div>
+      {test.failover?.switched && (
+        <div className="mb-2 rounded-md border border-brand-border bg-surface/85 px-2.5 py-1.5 text-[11.5px] text-ink-800">
+          {test.failover.message}
+        </div>
+      )}
       {test.results.map((r) => (
         <div key={r.title} className="flex flex-wrap items-center gap-2 py-1 text-[12px]">
           <span className={"shrink-0 " + (r.keep ? "text-deal" : "text-alert")}>
@@ -896,8 +1214,11 @@ export function AiPanel({
             </div>
             <p className="mt-0.5 text-[12px] text-ink-500">
               {activeProfile ? `${activeProfile.name} · ` : ""}
-              {s.baseUrl ? s.model + " @ " + s.baseUrl.replace(/^https?:\/\//, "") : t("还没有配置端点")}
-              {s.hasKey ? " · Key " + s.keyHint : t(" · 未设置 Key")}
+              {activeProfile?.baseUrl || s.baseUrl
+                ? (activeProfile?.model || s.model) + " @ " + (activeProfile?.baseUrl || s.baseUrl).replace(/^https?:\/\//, "")
+                : t("还没有配置端点")}
+              {(activeProfile?.hasKey ?? s.hasKey) ? " · Key " + (activeProfile?.keyHint || s.keyHint) : t(" · 未设置 Key")}
+              {activeProfile?.autoFallbackOnError ? t(" · 已开失败自动切换") : ""}
               {t(" · 推送前等待/极速抢码时机请到「推送规则」设置")}
             </p>
           </div>
@@ -906,15 +1227,17 @@ export function AiPanel({
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface-hover px-2 py-1 text-[12px]">
                 <span className="text-[11px] font-medium text-ink-500">{t("当前模型")}</span>
                 <select
-                  value={s.activeProfileId || ""}
+                  value={form.activeProfileId || s.activeProfileId || ""}
                   disabled={Boolean(switchingProfileId)}
                   onChange={(e) => void switchToProfile(e.target.value)}
                   aria-label={t("切换当前 AI 模型")}
-                  className="max-w-[180px] rounded bg-transparent pr-1 font-medium text-ink-900 outline-none"
+                  className="max-w-[200px] rounded bg-transparent pr-1 font-medium text-ink-900 outline-none"
                 >
                   {profiles.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
+                      {p.autoFallbackOnError ? " ⇄" : ""}
+                      {p.health ? " [异常]" : ""}
                       {p.hasKey ? "" : "（未配 Key）"}
                     </option>
                   ))}
@@ -983,22 +1306,30 @@ export function AiPanel({
           </div>
         </div>
 
+        {failoverBannerNode}
         {testResultNode}
 
         {backfill && (
-          <div className="rounded-lg border border-ink-200 bg-surface p-3 text-[12px] text-ink-700">
-            {t("执行完成（")}{backfill.mode ?? "pending"}{t("）：扫描 ")}{backfill.scanned}{t(" 条，判定 ")}{backfill.reviewed}{t(" 条（通过")}{" "}
-            {backfill.reviewed - backfill.rejected}{t(" / 拦掉 ")}{backfill.rejected}{t("）")}
-            {backfill.skippedBlocked ? (
-              <span className="text-ink-500">
-                {" "}
-                {t("· 已跳过 ")}{backfill.skippedBlocked}{t(" 条命中全局屏蔽词（省额度）")}
-              </span>
-            ) : null}
-            {backfill.reviewed === 0 && (backfill.skippedBlocked ?? 0) > 0 && !backfill.error ? (
-              <span className="ml-1 text-ink-500">{t("— 当前没有未被屏蔽的待审条目")}</span>
-            ) : null}
-            {backfill.error && <span className="text-alert"> · {backfill.error}</span>}
+          <div className="space-y-1.5 rounded-lg border border-ink-200 bg-surface p-3 text-[12px] text-ink-700">
+            <div>
+              {t("执行完成（")}{backfill.mode ?? "pending"}{t("）：扫描 ")}{backfill.scanned}{t(" 条，判定 ")}{backfill.reviewed}{t(" 条（通过")}{" "}
+              {backfill.reviewed - backfill.rejected}{t(" / 拦掉 ")}{backfill.rejected}{t("）")}
+              {backfill.skippedBlocked ? (
+                <span className="text-ink-500">
+                  {" "}
+                  {t("· 已跳过 ")}{backfill.skippedBlocked}{t(" 条命中全局屏蔽词（省额度）")}
+                </span>
+              ) : null}
+              {backfill.reviewed === 0 && (backfill.skippedBlocked ?? 0) > 0 && !backfill.error ? (
+                <span className="ml-1 text-ink-500">{t("— 当前没有未被屏蔽的待审条目")}</span>
+              ) : null}
+              {backfill.error && <span className="text-alert"> · {backfill.error}</span>}
+            </div>
+            {backfill.failover?.switched && (
+              <div className="rounded-md border border-brand-border bg-brand-subtle/50 px-2.5 py-1.5 text-[11.5px] text-ink-800">
+                {backfill.failover.message}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1679,7 +2010,8 @@ export function AiPanel({
           </div>
         </div>
 
-        {/* 模型切换/保存错误提示 */}
+        {/* 模型切换/保存错误提示与自动切换状态 */}
+        {failoverBannerNode}
         {modelError && (
           <div className="flex items-start justify-between gap-2 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2 text-[12px] text-alert">
             <div className="flex items-start gap-2">
@@ -1696,12 +2028,55 @@ export function AiPanel({
           </div>
         )}
 
+        {/* 当前模型自动切换就绪状态提示 */}
+        {activeProfile && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-200 bg-surface-hover px-3 py-2 text-[11.5px] text-ink-600">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <RefreshCw size={12} className={activeProfile.autoFallbackOnError ? "text-accent" : "text-ink-400"} />
+              {activeProfile.autoFallbackOnError ? (
+                eligibleFallbackProfiles.length > 0 ? (
+                  <span>
+                    {t("当前模型「{name}」已开启查询失败自动切换 · 可用备用模型 {n} 个：", {
+                      name: activeProfile.name,
+                      n: eligibleFallbackProfiles.length,
+                    })}
+                    <strong className="font-medium text-ink-900">
+                      {eligibleFallbackProfiles.map((p) => p.name).join("、")}
+                    </strong>
+                  </span>
+                ) : (
+                  <span className="text-code">
+                    {t("当前模型「{name}」已开启查询失败自动切换，但暂无其他已配 Key 且开启该选项的备用模型（失败时将保留当前模型并报错）", {
+                      name: activeProfile.name,
+                    })}
+                  </span>
+                )
+              ) : (
+                <span>
+                  {t("当前模型「{name}」未开启查询失败自动切换（查询失败时仅在当前模型报错，不会自动切换）", {
+                    name: activeProfile.name,
+                  })}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={togglingFallbackId === activeProfile.id}
+              onClick={() => void toggleProfileAutoFallback(activeProfile.id, !activeProfile.autoFallbackOnError)}
+              className="shrink-0 rounded-md border border-ink-200 bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-700 hover:border-brand hover:text-accent disabled:opacity-50"
+            >
+              {activeProfile.autoFallbackOnError ? t("关闭当前自动切换") : t("开启当前自动切换")}
+            </button>
+          </div>
+        )}
+
         {/* 多模型卡片切换列表 */}
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {profiles.map((prof) => {
-            const isActive = prof.id === s.activeProfileId;
+            const isActive = prof.id === (form.activeProfileId || s.activeProfileId);
             const isSelected = prof.id === effectiveSelectedId;
             const isSwitching = switchingProfileId === prof.id;
+            const isTogglingFallback = togglingFallbackId === prof.id;
             const providerLabel = AI_PROVIDER_LABELS[prof.provider] ?? prof.provider;
             return (
               <div
@@ -1709,17 +2084,82 @@ export function AiPanel({
                 onClick={() => selectProfileForEdit(prof)}
                 className={
                   "group relative flex cursor-pointer flex-col justify-between rounded-xl border p-3 transition-all " +
-                  (isActive
-                    ? "border-brand bg-brand-subtle/50 shadow-xs"
-                    : isSelected
-                      ? "border-ink-400 bg-surface-hover"
-                      : "border-ink-200 bg-surface hover:border-ink-300 hover:bg-surface-hover/60")
+                  (isActive && prof.health
+                    ? "border-alert bg-alert-subtle/30 shadow-xs"
+                    : isActive
+                      ? "border-brand bg-brand-subtle/50 shadow-xs"
+                      : prof.health
+                        ? isSelected
+                          ? "border-alert bg-alert-subtle/30"
+                          : "border-alert-border bg-alert-subtle/20 hover:border-alert"
+                        : isSelected
+                          ? "border-ink-400 bg-surface-hover"
+                          : "border-ink-200 bg-surface hover:border-ink-300 hover:bg-surface-hover/60")
                 }
               >
                 <div>
                   <div className="flex items-start justify-between gap-1.5">
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] font-semibold text-ink-900">{prof.name}</div>
+                    <div className="min-w-0 flex-1">
+                      {renamingProfileId === prof.id ? (
+                        <div
+                          className="flex items-center gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            autoFocus
+                            maxLength={60}
+                            value={inlineNameDraft}
+                            disabled={renamingSaving}
+                            onChange={(e) => setInlineNameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void submitInlineRename(prof.id);
+                              } else if (e.key === "Escape") {
+                                setRenamingProfileId(null);
+                              }
+                            }}
+                            aria-label={t("模型显示名称")}
+                            className="min-w-0 flex-1 rounded border border-brand bg-surface px-1.5 py-0.5 text-[12px] font-semibold text-ink-900 outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={renamingSaving}
+                            onClick={() => void submitInlineRename(prof.id)}
+                            title={t("保存名称")}
+                            className="shrink-0 rounded bg-solid p-1 text-on-solid hover:bg-solid-hover disabled:opacity-50"
+                          >
+                            {renamingSaving ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={renamingSaving}
+                            onClick={() => setRenamingProfileId(null)}
+                            title={t("取消")}
+                            className="shrink-0 rounded border border-ink-200 bg-surface p-1 text-ink-500 hover:bg-ink-100 hover:text-ink-900"
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <div className="truncate text-[13px] font-semibold text-ink-900">{prof.name}</div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(null);
+                              setRenamingProfileId(prof.id);
+                              setInlineNameDraft(prof.name);
+                            }}
+                            title={t("修改模型名称")}
+                            aria-label={t("修改模型名称")}
+                            className="shrink-0 rounded p-0.5 text-ink-400 opacity-75 transition-colors hover:bg-ink-100 hover:text-accent group-hover:opacity-100"
+                          >
+                            <Pencil size={11} />
+                          </button>
+                        </div>
+                      )}
                       <div className="mt-0.5 truncate font-mono text-[11px] text-ink-500">{prof.model}</div>
                     </div>
                     {isActive ? (
@@ -1778,11 +2218,74 @@ export function AiPanel({
                         {t("未配 Key")}
                       </span>
                     )}
+                    {prof.autoFallbackOnError && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-brand-subtle px-1.5 py-0.5 font-medium text-accent">
+                        <RefreshCw size={9} />
+                        {t("失败自动切换")}
+                      </span>
+                    )}
+                    {prof.health && (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded bg-alert-subtle px-1.5 py-0.5 font-medium text-alert"
+                        title={prof.health.error}
+                      >
+                        <AlertTriangle size={10} />
+                        {prof.health.label}
+                      </span>
+                    )}
                   </div>
+
+                  {prof.health && (
+                    <div
+                      className="mt-2 rounded-lg border border-alert-border/70 bg-alert-subtle/60 px-2 py-1.5 text-[11px] text-alert"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 font-medium">
+                        <span className="truncate">
+                          {prof.health.switchedAway ? t("异常并已自动切走") : t("最近查询异常")}
+                          {prof.health.failCount > 1 ? t("（连续 {n} 次）", { n: prof.health.failCount }) : ""}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-normal opacity-80">{timeAgo(prof.health.at)}</span>
+                          <button
+                            type="button"
+                            disabled={clearingErrorId === prof.id}
+                            onClick={() => void clearProfileErrorMark(prof.id)}
+                            className="rounded px-1 py-0.5 text-[10px] font-medium underline hover:bg-alert-subtle disabled:opacity-50"
+                          >
+                            {t("清除")}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="mt-0.5 line-clamp-2 leading-snug opacity-90" title={prof.health.error}>
+                        {prof.health.error}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                <div className="mt-3 flex items-center justify-between gap-2 border-t border-ink-100 pt-2">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-ink-100 pt-2">
                   <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(prof.autoFallbackOnError)}
+                      disabled={isTogglingFallback}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleProfileAutoFallback(prof.id, !prof.autoFallbackOnError);
+                      }}
+                      title={t("启用后，该模型查询失败时将自动切换，且可作为其他模型的备用切换目标")}
+                      className={
+                        "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-50 " +
+                        (prof.autoFallbackOnError
+                          ? "border-brand-border bg-brand-subtle text-accent"
+                          : "border-ink-200 bg-surface text-ink-500 hover:border-ink-300 hover:text-ink-800")
+                      }
+                    >
+                      {isTogglingFallback ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
+                      {prof.autoFallbackOnError ? t("自动切换：开") : t("自动切换：关")}
+                    </button>
                     {prof.docUrl && (
                       <a
                         href={prof.docUrl}
@@ -1908,6 +2411,15 @@ export function AiPanel({
                   placeholder={t('可选扩展 JSON 参数，如 {"chat_template_kwargs":{"enable_thinking":false}}')}
                   className="min-w-[260px] flex-1 rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-800 outline-none focus:border-brand"
                 />
+                <label className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-700">
+                  <input
+                    type="checkbox"
+                    checked={newModelDraft.autoFallbackOnError}
+                    onChange={(e) => setNewModelDraft({ ...newModelDraft, autoFallbackOnError: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-brand"
+                  />
+                  <span>{t("查询失败自动切换")}</span>
+                </label>
                 <button
                   type="button"
                   disabled={savingProfile}
@@ -1931,10 +2443,19 @@ export function AiPanel({
                 {t("正在编辑模型：")}
                 {selectedProfile?.name ?? form.model}
               </span>
-              {selectedProfile?.id === s.activeProfileId ? (
+              {selectedProfile?.id === (form.activeProfileId || s.activeProfileId) ? (
                 <span className="rounded bg-deal-subtle px-1.5 py-0.5 text-[10px] font-medium text-deal">{t("当前生效")}</span>
               ) : (
                 <span className="rounded bg-ink-100 px-1.5 py-0.5 text-[10px] font-normal text-ink-600">{t("备选配置")}</span>
+              )}
+              {selectedProfile?.health && (
+                <span
+                  className="inline-flex items-center gap-1 rounded bg-alert-subtle px-1.5 py-0.5 text-[10px] font-medium text-alert"
+                  title={selectedProfile.health.error}
+                >
+                  <AlertTriangle size={10} />
+                  {selectedProfile.health.label}
+                </span>
               )}
             </div>
             {selectedProfile?.provider === "teleai" && (
@@ -1944,7 +2465,17 @@ export function AiPanel({
             )}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("显示名称")}</span>
+              <input
+                maxLength={60}
+                value={profileNameDraft}
+                onChange={(e) => setProfileNameDraft(e.target.value)}
+                placeholder={selectedProfile?.model || t("输入模型显示名称（如：魔搭 DeepSeek）")}
+                className="w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-900 outline-none focus:border-brand"
+              />
+            </label>
             <label className="block">
               <span className="mb-1 block text-[12px] font-medium text-ink-700">{t("API 端点（OpenAI 兼容）")}</span>
               <input
@@ -2016,6 +2547,18 @@ export function AiPanel({
               />
             </label>
           </div>
+
+          <SwitchRow
+            label={t("查询失败自动切换")}
+            hint={t("启用后，当前模型查询返回错误时自动切换至其他已配置可用且同样开启该选项的模型继续处理；无可用模型时保留当前模型并提示错误。未启用时查询失败不会切换模型。")}
+            value={Boolean(form.autoFallbackOnError)}
+            onChange={(v) => {
+              setForm({ ...form, autoFallbackOnError: v });
+              if (selectedProfile) {
+                void toggleProfileAutoFallback(selectedProfile.id, v);
+              }
+            }}
+          />
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-200/70 pt-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -2267,6 +2810,7 @@ export function AiPanel({
                       temperature: form.temperature,
                       maxCompletionTokens: form.maxCompletionTokens,
                       extraBody: form.extraBody,
+                      autoFallbackOnError: Boolean(form.autoFallbackOnError),
                     }
                   : {}),
                 maxItems: form.maxItems,

@@ -1,13 +1,14 @@
 import { t } from "../lib/i18n.ts";
 import type { WorkspaceScope } from "../lib/navigation.ts";
 
-export function WorkspaceScopeBar({ scope, subject, canSwitch = false, siteAllowed = false, onChange, onOpenProfile }: {
+export function WorkspaceScopeBar({ scope, subject, canSwitch = false, siteAllowed = false, onChange, onOpenProfile, onBackToAdmin }: {
   scope: WorkspaceScope;
   subject: "rules" | "push" | "admin";
   canSwitch?: boolean;
   siteAllowed?: boolean;
   onChange: (scope: WorkspaceScope) => void;
   onOpenProfile?: () => void;
+  onBackToAdmin?: () => void;
 }) {
   const descriptions = {
     rules: scope === "personal" ? t("订阅与屏蔽只影响当前账号。") : t("全站规则影响公开内容与统一推送，请谨慎修改。"),
@@ -21,6 +22,11 @@ export function WorkspaceScopeBar({ scope, subject, canSwitch = false, siteAllow
         <p className="mt-1 text-[12px] leading-relaxed text-ink-500">{descriptions[subject]}</p>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {onBackToAdmin && scope === "site" && (
+          <button type="button" className="scope-link" onClick={onBackToAdmin}>
+            ← {t("返回管理区")}
+          </button>
+        )}
         {subject === "push" && scope === "personal" && onOpenProfile && <button type="button" className="scope-link" onClick={onOpenProfile}>{t("配置通知渠道")}</button>}
         {canSwitch && <div role="group" aria-label={t("切换设置范围")} className="scope-switch" title={t("切换范围会清空未保存输入，已保存设置不变")}>
           <button type="button" aria-pressed={scope === "personal"} onClick={() => onChange("personal")}>{t("我的账号")}</button>

@@ -18,12 +18,14 @@ import {
   DEFAULT_PROMPT,
   feedbackStats,
   getAiSettings,
+  getLastAiFailover,
   publicAiSettings,
   reviewItems,
   saveAiSettings,
   testAiConnection,
   type AiSettings,
 } from "./enrich/ai-settings.ts";
+import type { AiFailoverNotice, PublicAiModelProfile } from "../shared/ai-models.ts";
 
 function updateAi(
   id: number,
@@ -112,6 +114,7 @@ export function aiStats() {
     byCategory,
     byKind,
     dedup: { ...aiDedupStats(), degraded: aiDedupDegradation() },
+    lastFailover: getLastAiFailover(),
     recent: recent.map((r) => {
       let v: { keep?: boolean; kind?: string; reason?: string; category?: string; obtain?: string; quality?: number } = {};
       try {
@@ -147,9 +150,20 @@ export type BackfillMode = "pending" | "recent" | "rejected";
 export async function backfillAi(
   limit = 200,
   mode: BackfillMode = "pending",
-): Promise<{ reviewed: number; rejected: number; skippedBlocked: number; scanned: number; mode: BackfillMode; error?: string }> {
-  const s = getAiSettings();
-  if (!aiReady(s)) return { reviewed: 0, rejected: 0, skippedBlocked: 0, scanned: 0, mode, error: "AI 未启用或未配置" };
+): Promise<{
+  reviewed: number;
+  rejected: number;
+  skippedBlocked: number;
+  scanned: number;
+  mode: BackfillMode;
+  error?: string;
+  failover?: AiFailoverNotice | null;
+  switched?: boolean;
+  activeProfile?: PublicAiModelProfile;
+  settings?: ReturnType<typeof publicAiSettings>;
+}> {
+  let activeSettings = getAiSettings();
+  if (!aiReady(activeSettings)) return { reviewed: 0, rejected: 0, skippedBlocked: 0, scanned: 0, mode, error: "AI 未启用或未配置" };
 
   const safeLimit = Math.min(Math.max(Math.round(limit), 1), 2000);
   const scanLimit = Math.min(safeLimit * 4, 4000);
@@ -192,16 +206,17 @@ export async function backfillAi(
   const jobId = startAiJob({
     stage: "backfill",
     label: `历史库补审（${modeLabel}）`,
-    model: s.model,
+    model: activeSettings.model,
     total: activeRows.length,
-    totalBatches: Math.ceil(activeRows.length / s.batchSize),
+    totalBatches: Math.ceil(activeRows.length / activeSettings.batchSize),
   });
 
   let reviewed = 0;
-let rejected = 0;
+  let rejected = 0;
   const keptIds: number[] = [];
   let lastError: string | undefined;
-  const CHUNK = Math.max(s.batchSize * s.concurrency, 24);
+  let failover: AiFailoverNotice | null = null;
+  const CHUNK = Math.max(activeSettings.batchSize * activeSettings.concurrency, 24);
 
   try {
     for (let start = 0; start < activeRows.length; start += CHUNK) {
@@ -219,7 +234,13 @@ let rejected = 0;
       }));
       let map;
       try {
-        map = await reviewItems(raws as never, { ...s, maxItems: chunk.length }, {
+        map = await reviewItems(raws as never, { ...activeSettings, maxItems: chunk.length }, {
+          onFailover: (notice) => {
+            failover = notice;
+            if (notice.switched) {
+              activeSettings = getAiSettings();
+            }
+          },
           onBatch: (ev) => {
             if (ev.error) lastError = ev.error;
             let bKept = 0;
@@ -260,7 +281,7 @@ let rejected = 0;
         const v = map.get(i);
         if (!v) continue;
         reviewed += 1;
-if (!v.keep) rejected += 1;
+        if (!v.keep) rejected += 1;
         else keptIds.push(row.id);
         const obtain = v.obtain ?? guessObtain(row.title, row.summary ?? "");
         const priceInfo = extractPrice(row.title, row.summary);
@@ -322,7 +343,7 @@ if (!v.keep) rejected += 1;
         finalCategory = categoryForSource(row.source_id, finalCategory, hints);
         const effectiveKeep = kind === "noise" ? false : v.keep;
         const keep = effectiveKeep ? 1 : 0;
-        const verdictModel = normalizeModelId(v.model || s.model);
+        const verdictModel = normalizeModelId(v.model || activeSettings.model);
         const verdictConf = typeof v.confidence === "number" ? Math.min(5, Math.max(1, Math.round(v.confidence))) : null;
         const dealTier = resolveDealTier({
           keep: effectiveKeep,
@@ -358,7 +379,7 @@ if (!v.keep) rejected += 1;
       }
       if (map.size > 0) {
         recordAiAuditMetrics({
-          model: normalizeModelId(s.model),
+          model: normalizeModelId(activeSettings.model),
           sourceId: chunk[0]?.source_id ?? "all",
           reviewedCount: map.size,
           needsReviewCount: 0,
@@ -366,9 +387,10 @@ if (!v.keep) rejected += 1;
         });
       }
     }
+    const finalFailover = failover as AiFailoverNotice | null;
     finishAiJob(jobId, {
       skippedBlocked,
-      error: reviewed === 0 ? lastError : undefined,
+      error: reviewed === 0 ? (finalFailover?.message || lastError) : undefined,
     });
   } catch (err) {
     finishAiJob(jobId, {
@@ -378,7 +400,7 @@ if (!v.keep) rejected += 1;
     throw err;
   }
 
-// 补审/重审通过后顺带走一次 AI 语义去重聚类，避免历史库继续留着同活动多条
+  // 补审/重审通过后顺带走一次 AI 语义去重聚类，避免历史库继续留着同活动多条
   if (keptIds.length && getAiSettings().aiDedupEnabled) {
     try {
       await dedupeKeptItemsWithAi(keptIds);
@@ -387,7 +409,25 @@ if (!v.keep) rejected += 1;
     }
   }
 
-  return { reviewed, rejected, skippedBlocked, scanned: rows.length, mode };
+  const finalFailover = failover as AiFailoverNotice | null;
+  const switched = Boolean(finalFailover?.switched);
+  const latestPub = switched ? publicAiSettings() : undefined;
+  return {
+    reviewed,
+    rejected,
+    skippedBlocked,
+    scanned: rows.length,
+    mode,
+    ...(reviewed === 0 && (finalFailover?.message || lastError) ? { error: finalFailover?.message || lastError } : {}),
+    ...(finalFailover ? { failover: finalFailover } : {}),
+    ...(switched && latestPub
+      ? {
+          switched: true,
+          settings: latestPub,
+          activeProfile: latestPub.profiles.find((p) => p.id === latestPub.activeProfileId),
+        }
+      : {}),
+  };
 }
 
 /**

@@ -3,9 +3,10 @@ import { FeedViewSwitch, type FeedView } from "./FeedViewSwitch.tsx";
 import { t } from "../lib/i18n.ts";
 
 /** One calm row: what this channel enforces, how many items, how to view them, and the rare actions. */
-export function FeedToolbar({ policyLabels, loading, total, view, onView, showSummary, canToggleSummary, onToggleSummary, canMarkRead, onMarkRead }: {
+export function FeedToolbar({ policyLabels, loading, hasData = true, total, view, onView, showSummary, canToggleSummary, onToggleSummary, canMarkRead, onMarkRead }: {
   policyLabels: string[];
   loading: boolean;
+  hasData?: boolean;
   total: number;
   view: FeedView;
   onView: (view: FeedView) => void;
@@ -26,7 +27,15 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
       <p>{full}</p>
     </details>
     <div className="ml-auto flex shrink-0 items-center gap-2">
-      <span className="text-[12px] whitespace-nowrap text-ink-500" aria-live="polite">{loading ? t("加载中…") : t("共 {count} 条", { count: total })}</span>
+      <span
+        className={
+          "min-w-[68px] text-right text-[12px] whitespace-nowrap tabular-nums transition-opacity duration-150 " +
+          (loading && hasData ? "text-ink-400" : "text-ink-500")
+        }
+        aria-live="polite"
+      >
+        {loading && !hasData ? t("加载中…") : t("共 {count} 条", { count: total })}
+      </span>
       <FeedViewSwitch value={view} onChange={onView} />
       <details className="feed-more">
         <summary aria-label={t("更多操作")} title={t("更多操作")}><MoreHorizontal size={16} aria-hidden="true" /></summary>

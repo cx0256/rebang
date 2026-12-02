@@ -2,8 +2,10 @@ import { all, get, run, tx } from "../db.ts";
 import {
   aiReady,
   buildExtraProviderParams,
+  executeWithProfileFallback,
   getAiSettings,
   getCandidateModels,
+  isAutoFallbackEnabled,
   markModelCooldown,
   type AiSettings,
 } from "./ai-settings.ts";
@@ -112,10 +114,6 @@ export async function findSemanticDuplicatesWithAi(
 
   const validAnchorIds = new Set(anchors.map((a) => a.id));
   const candidateIds = new Set(candidates.map((c) => c.id));
-  const endpoint = s.baseUrl.replace(/\/+$/, "") + "/chat/completions";
-  const ac = new AbortController();
-  const timeoutMs = Math.max(s.timeoutSec * 1000, 12_000);
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
 
   const payload = {
     anchors: anchors.slice(0, 40).map((a) => ({
@@ -135,42 +133,59 @@ export async function findSemanticDuplicatesWithAi(
     })),
   };
 
-  try {
-    const modelCandidates = getCandidateModels(s.model);
-    let res: Response | null = null;
-    for (let i = 0; i < modelCandidates.length; i += 1) {
-      const activeModel = modelCandidates[i]!;
-      res = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(s.apiKey ? { authorization: "Bearer " + s.apiKey } : {}),
-        },
-        body: JSON.stringify({
-          model: activeModel,
-          temperature: 0,
-          ...buildExtraProviderParams(s.baseUrl, activeModel, s.extraBody, s.maxCompletionTokens),
-          messages: [
-            { role: "system", content: DEDUP_SYSTEM_PROMPT },
-            { role: "user", content: JSON.stringify(payload) },
-          ],
-        }),
-        signal: ac.signal,
-      });
-      if (res.ok) break;
-      const errText = (await res.text()).slice(0, 200);
-      const failover = markModelCooldown(activeModel, res.status, errText);
-      if (failover && i < modelCandidates.length - 1) {
-        console.warn(`[ai-dedup] 模型 ${activeModel} 额度耗尽/限流 (HTTP ${res.status})，切换至 ${modelCandidates[i + 1]}`);
-        continue;
+  const requestDedup = async (target: AiSettings): Promise<string> => {
+    const endpoint = target.baseUrl.replace(/\/+$/, "") + "/chat/completions";
+    const ac = new AbortController();
+    const timeoutMs = Math.max(target.timeoutSec * 1000, 12_000);
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const allowIntraModelSwitch = isAutoFallbackEnabled(target);
+      const allModels = getCandidateModels(target.model);
+      const modelCandidates = allowIntraModelSwitch ? allModels : allModels.slice(0, 1);
+      let res: Response | null = null;
+      for (let i = 0; i < modelCandidates.length; i += 1) {
+        const activeModel = modelCandidates[i]!;
+        res = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(target.apiKey ? { authorization: "Bearer " + target.apiKey } : {}),
+          },
+          body: JSON.stringify({
+            model: activeModel,
+            temperature: 0,
+            ...buildExtraProviderParams(target.baseUrl, activeModel, target.extraBody, target.maxCompletionTokens),
+            messages: [
+              { role: "system", content: DEDUP_SYSTEM_PROMPT },
+              { role: "user", content: JSON.stringify(payload) },
+            ],
+          }),
+          signal: ac.signal,
+        });
+        if (res.ok) break;
+        const errText = (await res.text()).slice(0, 200);
+        const failover = allowIntraModelSwitch && markModelCooldown(activeModel, res.status, errText);
+        if (failover && i < modelCandidates.length - 1) {
+          console.warn(`[ai-dedup] 模型 ${activeModel} 额度耗尽/限流 (HTTP ${res.status})，切换至 ${modelCandidates[i + 1]}`);
+          continue;
+        }
+        throw new Error(`AI 去重 HTTP ${res.status} ${errText.slice(0, 100)}`);
       }
-      throw new Error(`AI 去重 HTTP ${res.status} ${errText.slice(0, 100)}`);
+      if (!res || !res.ok) {
+        throw new Error("AI 去重所有候选模型均不可用");
+      }
+      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+      return data.choices?.[0]?.message?.content ?? "";
+    } finally {
+      clearTimeout(timer);
     }
-    if (!res || !res.ok) {
-      throw new Error("AI 去重所有候选模型均不可用");
-    }
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-    const content = data.choices?.[0]?.message?.content ?? "";
+  };
+
+  try {
+    const { result: content } = await executeWithProfileFallback({
+      settings: s,
+      run: (target) => requestDedup(target),
+    });
     const jsonText = /\[[\s\S]*\]/.exec(content)?.[0];
     if (!jsonText) return out;
     const arr = JSON.parse(jsonText) as Array<{
@@ -195,8 +210,6 @@ export async function findSemanticDuplicatesWithAi(
     const msg = err instanceof Error ? err.message : String(err);
     noteDegraded(msg);
     console.log("[ai-dedup] 语义去重降级跳过:", msg);
-  } finally {
-    clearTimeout(timer);
   }
   return out;
 }
