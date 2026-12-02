@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Star,
   Trash2,
@@ -91,9 +92,13 @@ const READ_STORAGE_KEY = "rebang_read_uids_v1";
 const TAB_VIEWS_STORAGE_KEY = "rebang_tab_views_v2";
 const TAB_ORDER_STORAGE_KEY = "rebang_tab_order_v2";
 
-function loadLocalTabViews(): Record<string, RebangView> {
+function scopedKey(base: string, scope: string): string {
+  return scope ? `${base}:${scope}` : base;
+}
+
+function loadLocalTabViews(scope: string): Record<string, RebangView> {
   try {
-    const raw = localStorage.getItem(TAB_VIEWS_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedKey(TAB_VIEWS_STORAGE_KEY, scope));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const out: Record<string, RebangView> = {};
@@ -108,9 +113,9 @@ function loadLocalTabViews(): Record<string, RebangView> {
   }
 }
 
-function saveLocalTabViews(map: Record<string, RebangView>) {
+function saveLocalTabViews(map: Record<string, RebangView>, scope: string) {
   try {
-    localStorage.setItem(TAB_VIEWS_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(scopedKey(TAB_VIEWS_STORAGE_KEY, scope), JSON.stringify(map));
   } catch {
     // ignore
   }
@@ -135,9 +140,9 @@ function normalizeTabOrder(input?: unknown, customTabs: RebangCustomTab[] = []):
   return out;
 }
 
-function loadLocalTabOrder(): RebangTabKey[] {
+function loadLocalTabOrder(scope: string): RebangTabKey[] {
   try {
-    const raw = localStorage.getItem(TAB_ORDER_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedKey(TAB_ORDER_STORAGE_KEY, scope));
     if (!raw) return [...DEFAULT_TAB_ORDER];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -150,17 +155,17 @@ function loadLocalTabOrder(): RebangTabKey[] {
   }
 }
 
-function saveLocalTabOrder(order: RebangTabKey[]) {
+function saveLocalTabOrder(order: RebangTabKey[], scope: string) {
   try {
-    localStorage.setItem(TAB_ORDER_STORAGE_KEY, JSON.stringify(order));
+    localStorage.setItem(scopedKey(TAB_ORDER_STORAGE_KEY, scope), JSON.stringify(order));
   } catch {
     // ignore
   }
 }
 
-function loadReadSet(): Set<string> {
+function loadReadSet(scope: string): Set<string> {
   try {
-    const raw = localStorage.getItem(READ_STORAGE_KEY);
+    const raw = localStorage.getItem(scopedKey(READ_STORAGE_KEY, scope));
     if (!raw) return new Set();
     const arr = JSON.parse(raw);
     return Array.isArray(arr) ? new Set(arr.slice(-600)) : new Set();
@@ -169,9 +174,9 @@ function loadReadSet(): Set<string> {
   }
 }
 
-function saveReadSet(set: Set<string>) {
+function saveReadSet(set: Set<string>, scope: string) {
   try {
-    localStorage.setItem(READ_STORAGE_KEY, JSON.stringify(Array.from(set).slice(-600)));
+    localStorage.setItem(scopedKey(READ_STORAGE_KEY, scope), JSON.stringify(Array.from(set).slice(-600)));
   } catch {
     // ignore
   }
@@ -235,14 +240,22 @@ declare global {
 
 export function RebangPanel({
   search,
+  onSearchChange,
   onNotify,
   canManage = false,
+  canManageCustomSources = false,
+  storageScope = "guest",
+  onRequestLogin,
 }: {
   search: string;
+  onSearchChange?: (value: string) => void;
   onNotify: (msg: string) => void;
   canManage?: boolean;
+  canManageCustomSources?: boolean;
+  storageScope?: string;
+  onRequestLogin?: () => void;
 }) {
-  const [category, setCategory] = useState<RebangCategory>(() => loadLocalTabOrder()[0] ?? "all");
+  const [category, setCategory] = useState<RebangCategory>(() => loadLocalTabOrder(storageScope)[0] ?? "all");
   const userPickedCategoryRef = useRef(false);
   const hydratedFirstTabRef = useRef(false);
   const [selectedPlatform, setSelectedPlatform] = useState<string>("all");
@@ -253,8 +266,8 @@ export function RebangPanel({
   const [catalog, setCatalog] = useState<RebangCatalogPlatform[]>([]);
   const [providers, setProviders] = useState<RebangProviderMeta[]>([]);
   const [userConfig, setUserConfig] = useState<RebangUserConfig>(() => ({
-    tabOrder: loadLocalTabOrder(),
-    tabViewModes: loadLocalTabViews(),
+    tabOrder: loadLocalTabOrder(storageScope),
+    tabViewModes: loadLocalTabViews(storageScope),
     favoritePlatforms: [],
     allPlatformOrder: [],
     customTabs: [],
@@ -265,7 +278,7 @@ export function RebangPanel({
   const [loading, setLoading] = useState(true);
   const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
-  const [readSet, setReadSet] = useState<Set<string>>(() => loadReadSet());
+  const [readSet, setReadSet] = useState<Set<string>>(() => loadReadSet(storageScope));
   const [detail, setDetail] = useState<FlatHotItem | null>(null);
   const [coverBroken, setCoverBroken] = useState(false);
   const [previewState, setPreviewState] = useState<
@@ -442,7 +455,7 @@ export function RebangPanel({
         ...(userConfig.tabViewModes ?? {}),
         [tabId]: nextMode,
       };
-      saveLocalTabViews(nextMap);
+      saveLocalTabViews(nextMap, storageScope);
       setUserConfig((prev) => ({ ...prev, tabViewModes: nextMap }));
       if (!canManage) return;
       try {
@@ -454,14 +467,14 @@ export function RebangPanel({
         });
         if (res.ok) {
           const saved = (await res.json()) as RebangUserConfig;
-          if (saved.tabViewModes) saveLocalTabViews(saved.tabViewModes);
+          if (saved.tabViewModes) saveLocalTabViews(saved.tabViewModes, storageScope);
           setUserConfig(saved);
         }
       } catch {
         // 已保存在本地 localStorage，静默忽略网络错误
       }
     },
-    [userConfig.tabViewModes, canManage],
+    [userConfig.tabViewModes, canManage, storageScope],
   );
 
   const fetchCatalog = useCallback(async () => {
@@ -479,11 +492,11 @@ export function RebangPanel({
         const customTabs = data.config.customTabs ?? [];
         const normalizedOrder = normalizeTabOrder(data.config.tabOrder, customTabs);
         const mergedViews: Record<string, RebangView> = {
-          ...loadLocalTabViews(),
+          ...loadLocalTabViews(storageScope),
           ...(data.config.tabViewModes ?? {}),
         };
-        saveLocalTabOrder(normalizedOrder);
-        saveLocalTabViews(mergedViews);
+        saveLocalTabOrder(normalizedOrder, storageScope);
+        saveLocalTabViews(mergedViews, storageScope);
         setUserConfig({
           ...data.config,
           tabViewModes: mergedViews,
@@ -508,13 +521,13 @@ export function RebangPanel({
     } catch {
       // ignore
     }
-  }, [category, canManage]);
+  }, [category, canManage, storageScope]);
 
   const persistTabOrder = useCallback(
     async (nextOrder: RebangTabKey[], notifyText?: string) => {
       if (!canManage) return;
       const clean = normalizeTabOrder(nextOrder, userConfig.customTabs);
-      saveLocalTabOrder(clean);
+      saveLocalTabOrder(clean, storageScope);
       setUserConfig((prev) => ({ ...prev, tabOrder: clean }));
       try {
         const res = await fetch("/api/rebang/config", {
@@ -525,7 +538,7 @@ export function RebangPanel({
         });
         if (res.ok) {
           const saved = (await res.json()) as RebangUserConfig;
-          saveLocalTabOrder(saved.tabOrder);
+          saveLocalTabOrder(saved.tabOrder, storageScope);
           setUserConfig(saved);
         }
         if (notifyText) onNotify(notifyText);
@@ -533,7 +546,7 @@ export function RebangPanel({
         onNotify("Tab 顺序已保存到本地");
       }
     },
-    [userConfig.customTabs, onNotify, canManage],
+    [userConfig.customTabs, onNotify, canManage, storageScope],
   );
 
   const moveTab = useCallback(
@@ -689,7 +702,7 @@ export function RebangPanel({
           onNotify(data.error || "创建标签页失败");
           return null;
         }
-        saveLocalTabOrder(data.config.tabOrder);
+        saveLocalTabOrder(data.config.tabOrder, storageScope);
         setUserConfig(data.config);
         onNotify(`已新建标签页「${data.tab.name}」`);
         return data.tab;
@@ -698,7 +711,7 @@ export function RebangPanel({
         return null;
       }
     },
-    [onNotify],
+    [onNotify, storageScope],
   );
 
   const updateCustomTab = useCallback(
@@ -715,7 +728,7 @@ export function RebangPanel({
           onNotify(data.error || "更新标签页失败");
           return;
         }
-        saveLocalTabOrder(data.config.tabOrder);
+        saveLocalTabOrder(data.config.tabOrder, storageScope);
         setUserConfig(data.config);
         if (category === tabId) {
           void fetchBoards(tabId, false);
@@ -725,7 +738,7 @@ export function RebangPanel({
         onNotify(`更新失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [category, fetchBoards, onNotify],
+    [category, fetchBoards, onNotify, storageScope],
   );
 
   const deleteCustomTab = useCallback(
@@ -740,7 +753,7 @@ export function RebangPanel({
           onNotify(data.error || "删除标签页失败");
           return;
         }
-        saveLocalTabOrder(data.config.tabOrder);
+        saveLocalTabOrder(data.config.tabOrder, storageScope);
         setUserConfig(data.config);
         if (category === tabId) {
           setCategory(data.config.tabOrder[0] ?? "mine");
@@ -750,7 +763,7 @@ export function RebangPanel({
         onNotify(`删除失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [category, onNotify],
+    [category, onNotify, storageScope],
   );
 
   const toggleFavoritePlatform = useCallback(
@@ -789,8 +802,8 @@ export function RebangPanel({
       const customTabs = nextConfig.customTabs ?? [];
       const normalizedOrder = normalizeTabOrder(nextConfig.tabOrder, customTabs);
       const nextViews = nextConfig.tabViewModes ?? userConfig.tabViewModes ?? {};
-      saveLocalTabOrder(normalizedOrder);
-      saveLocalTabViews(nextViews);
+      saveLocalTabOrder(normalizedOrder, storageScope);
+      saveLocalTabViews(nextViews, storageScope);
       setUserConfig({
         ...nextConfig,
         tabViewModes: nextViews,
@@ -802,12 +815,12 @@ export function RebangPanel({
       void fetchCatalog();
       void fetchBoards(category, false);
     },
-    [category, fetchBoards, fetchCatalog],
+    [category, fetchBoards, fetchCatalog, storageScope],
   );
 
   const openManager = (sec: "platforms" | "custom", tabId?: string, expandNga = false) => {
     if (!canManage) return;
-    setManagerSection(sec);
+    setManagerSection(canManageCustomSources ? sec : "platforms");
     setManagerTabId(tabId ?? category);
     setManagerExpandNga(expandNga);
     setManagerOpen(true);
@@ -827,20 +840,20 @@ export function RebangPanel({
       if (prev.has(uid)) return prev;
       const next = new Set(prev);
       next.add(uid);
-      saveReadSet(next);
+      saveReadSet(next, storageScope);
       return next;
     });
-  }, []);
+  }, [storageScope]);
 
   const toggleRead = useCallback((uid: string) => {
     setReadSet((prev) => {
       const next = new Set(prev);
       if (next.has(uid)) next.delete(uid);
       else next.add(uid);
-      saveReadSet(next);
+      saveReadSet(next, storageScope);
       return next;
     });
-  }, []);
+  }, [storageScope]);
 
   const queryText = search.trim().toLowerCase();
 
@@ -867,12 +880,15 @@ export function RebangPanel({
       }));
 
       if (queryText) {
-        items = items.filter(
-          (i) =>
-            i.title.toLowerCase().includes(queryText) ||
-            (i.desc && i.desc.toLowerCase().includes(queryText)) ||
-            board.name.toLowerCase().includes(queryText),
-        );
+        const tokens = queryText.split(/\s+/).filter(Boolean);
+        const includes = tokens.filter((tok) => !tok.startsWith("-") || tok.length === 1);
+        const excludes = tokens.filter((tok) => tok.startsWith("-") && tok.length > 1).map((tok) => tok.slice(1));
+        items = items.filter((i) => {
+          const hay = `${i.title}\n${i.desc ?? ""}\n${board.name}`.toLowerCase();
+          if (includes.length > 0 && !includes.every((w) => hay.includes(w))) return false;
+          if (excludes.some((w) => hay.includes(w))) return false;
+          return true;
+        });
       }
       if (unreadOnly) items = items.filter((i) => !readSet.has(i.uid));
       if (withHotOnly) items = items.filter((i) => Boolean(i.hot));
@@ -1137,7 +1153,7 @@ export function RebangPanel({
     setReadSet((prev) => {
       const next = new Set(prev);
       flatItems.forEach((i) => next.add(i.uid));
-      saveReadSet(next);
+      saveReadSet(next, storageScope);
       return next;
     });
     onNotify(`已将当前 ${flatItems.length} 条标为已读`);
@@ -1146,7 +1162,7 @@ export function RebangPanel({
   const clearReadHistory = () => {
     const empty = new Set<string>();
     setReadSet(empty);
-    saveReadSet(empty);
+    saveReadSet(empty, storageScope);
     onNotify("已清空本机热榜已读记录");
   };
 
@@ -1591,26 +1607,65 @@ export function RebangPanel({
             </button>
           )}
 
-          {canManage && (
-            <div className="ml-auto flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => openManager("platforms", category)}
-                className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
-              >
-                <SlidersHorizontal size={12} />
-                {currentCustomTab ? `编辑「${currentCustomTab.name}」` : "管理标签与平台"}
-              </button>
-              <button
-                type="button"
-                onClick={() => openManager("custom", category)}
-                className="inline-flex items-center gap-1 rounded-md bg-solid px-2.5 py-1 text-[12px] font-medium text-on-solid transition-colors hover:bg-solid-hover"
-              >
-                <Plus size={12} />
-                添加 API 源
-              </button>
-            </div>
-          )}
+          <div className="ml-auto flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto">
+            {onSearchChange && (
+              <div className="relative min-w-0 flex-1 sm:w-44 sm:flex-none md:w-52">
+                <Search
+                  size={12}
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400"
+                />
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={search}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      if (search) onSearchChange("");
+                      else e.currentTarget.blur();
+                    }
+                  }}
+                  aria-label="筛选当前热榜"
+                  title="仅筛选当前热榜内容（支持空格多词，-词排除）"
+                  placeholder={`搜「${getTabLabel(category)}」…`}
+                  className="h-8 w-full rounded-md border border-ink-200 bg-canvas pr-6 pl-7 text-[12px] text-ink-950 transition-colors outline-none placeholder:text-ink-400 focus:border-accent focus:bg-surface"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => onSearchChange("")}
+                    className="feed-search-clear absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+                    title="清空当前热榜搜索"
+                    aria-label="清空当前热榜搜索"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            )}
+            {canManage && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openManager("platforms", category)}
+                  className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 transition-colors hover:border-brand-border hover:bg-brand-subtle hover:text-accent"
+                >
+                  <SlidersHorizontal size={12} />
+                  {currentCustomTab ? `编辑「${currentCustomTab.name}」` : "管理标签与平台"}
+                </button>
+                {canManageCustomSources && (
+                  <button
+                    type="button"
+                    onClick={() => openManager("custom", category)}
+                    className="inline-flex items-center gap-1 rounded-md bg-solid px-2.5 py-1 text-[12px] font-medium text-on-solid transition-colors hover:bg-solid-hover"
+                  >
+                    <Plus size={12} />
+                    添加 API 源
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         {/* 平台胶囊快捷切换行 */}
@@ -1675,7 +1730,9 @@ export function RebangPanel({
                 {currentCustomTab ? `为「${currentCustomTab.name}」添加平台` : "打造你的专属热榜页"}
               </h3>
               <p className="mx-auto mt-1.5 max-w-md text-[12px] leading-relaxed text-ink-500">
-                在「{getTabLabel(category)}」里添加你常看的平台，或填写任意 JSON / RSS 接口地址接入自定义数据源，卡片可直接拖拽调整展示顺序。
+                {canManageCustomSources
+                  ? `在「${getTabLabel(category)}」里添加你常看的平台，或填写任意 JSON / RSS 接口地址接入自定义数据源，卡片可直接拖拽调整展示顺序。`
+                  : `在「${getTabLabel(category)}」里添加你常看的平台与 NGA 细分版块，配置仅保存在你当前账号下，卡片可直接拖拽调整展示顺序。`}
               </p>
 
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
@@ -1687,14 +1744,16 @@ export function RebangPanel({
                   <SlidersHorizontal size={13} />
                   挑选平台加入本页
                 </button>
-                <button
-                  type="button"
-                  onClick={() => openManager("custom", category)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-4 py-2 text-[12px] font-medium text-ink-800 hover:bg-surface-hover"
-                >
-                  <Plus size={13} />
-                  添加自定义 API 数据源
-                </button>
+                {canManageCustomSources && (
+                  <button
+                    type="button"
+                    onClick={() => openManager("custom", category)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-4 py-2 text-[12px] font-medium text-ink-800 hover:bg-surface-hover"
+                  >
+                    <Plus size={13} />
+                    添加自定义 API 数据源
+                  </button>
+                )}
               </div>
 
               {catalog.length > 0 && (
@@ -1727,16 +1786,31 @@ export function RebangPanel({
                 「{getTabLabel(category)}」暂未配置平台
               </h3>
               <p className="mx-auto mt-1.5 max-w-md text-[12px] leading-relaxed text-ink-500">
-                可以切换到「全部平台」查看全网实时热榜聚合内容。
+                {onRequestLogin
+                  ? "登录后即可独立保存专属热榜标签页与平台排序；或先切换到「全部平台」查看实时热榜。"
+                  : "可以切换到「全部平台」查看全网实时热榜聚合内容。"}
               </p>
-              <div className="mt-5 flex justify-center">
+              <div className="mt-5 flex flex-wrap justify-center gap-2">
+                {onRequestLogin && (
+                  <button
+                    type="button"
+                    onClick={onRequestLogin}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
+                  >
+                    登录后自定义我的热榜
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     userPickedCategoryRef.current = true;
                     setCategory("all");
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
+                  className={
+                    onRequestLogin
+                      ? "inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-4 py-2 text-[12px] font-medium text-ink-800 hover:bg-surface-hover"
+                      : "inline-flex items-center gap-1.5 rounded-lg bg-solid px-4 py-2 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
+                  }
                 >
                   查看全部平台
                 </button>
@@ -2448,9 +2522,10 @@ export function RebangPanel({
         <RebangMineManager
           key={`${managerOpen ? "open" : "closed"}-${managerSection}-${managerTabId}-${managerExpandNga ? "nga" : "std"}`}
           open={managerOpen}
-          initialSection={managerSection}
+          initialSection={canManageCustomSources ? managerSection : "platforms"}
           initialTabId={managerTabId}
           ngaOnly={managerExpandNga}
+          canManageCustomSources={canManageCustomSources}
           catalog={catalog}
           providers={providers}
           config={userConfig}

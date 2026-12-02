@@ -128,8 +128,9 @@ html[data-theme="dark"] {
     -moz-osx-font-smoothing: grayscale;
   }
   select {
-    appearance: none;
     -webkit-appearance: none;
+    -moz-appearance: none;
+    appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23646f80' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
     background-position: right 8px center;
@@ -137,6 +138,12 @@ html[data-theme="dark"] {
     padding-right: 26px !important;
     line-height: 1.25;
     vertical-align: middle;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  select::picker-icon {
+    display: none;
   }
   html[data-theme="dark"] select {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23949dab' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
@@ -490,6 +497,7 @@ html[data-theme="dark"] {
 @media (max-width: 767px) { .feed-view-switch button[data-view="grid3"] { display: none; } }
 .filter-category .panel, .filter-popover .panel { max-width: calc(100vw - 32px); }
 .site-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); inset: 0; margin: auto; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--color-ink-900); }
+.site-dialog.global-search-dialog { width: min(680px, calc(100vw - 24px)); margin: clamp(20px, 9vh, 84px) auto auto; border-radius: 12px; }
 .site-dialog::backdrop { background: rgb(17 19 24 / .35); }
 body:has(.site-dialog[open]) { overflow: hidden; }
 @media (max-width: 639px) {
@@ -499,7 +507,8 @@ body:has(.site-dialog[open]) { overflow: hidden; }
   .feed-more > summary { width: 44px; height: 44px; }
   .workspace-rail button, .workspace-rail a, .channel-nav button, .feed-controls button, .feed-controls select, .scope-switch button, .scope-link, .notice-dismiss, .site-dialog button { min-height: 44px; }
   .feed-controls .filter-popover-panel button { min-height: 32px; }
-  .feed-controls .filter-chip button { min-height: 24px; }
+  .feed-controls .filter-chip button, .feed-controls .feed-search-clear { min-height: 24px; }
+  .global-search-dialog button { min-height: unset; }
   .workspace-rail .mobile-toolbar button, .workspace-rail .mobile-toolbar a, .workspace-rail .mobile-toolbar summary { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-color: transparent; background: transparent; }
   .workspace-rail .mobile-toolbar summary { border: 1px solid transparent; }
   .workspace-rail .mobile-toolbar button:hover, .workspace-rail .mobile-toolbar a:hover, .workspace-rail .mobile-toolbar summary:hover { background: var(--color-canvas-subtle); }

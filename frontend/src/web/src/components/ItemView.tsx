@@ -293,7 +293,6 @@ export function CompactRow({
   const aiRejected = item.ai?.keep === false;
   const isHumanRejected = aiRejected && item.ai?.humanAction === "override_reject";
   const showPrice = item.kind !== "news" && item.kind !== "info";
-  const isUrgentDeal = !aiRejected && (item.deal_tier === "urgent" || item.ai?.tier === "urgent");
   const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || item.score >= 88);
   const name = sourceName(item.source_id);
   const rawCategoryLabel = categoryLabelForKind(item.category, item.kind);
@@ -310,11 +309,9 @@ export function CompactRow({
         (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
         (aiRejected
           ? "shadow-[inset_3px_0_0_0_var(--color-alert)] bg-alert-subtle/15 "
-          : isUrgentDeal
-            ? "shadow-[inset_3px_0_0_0_var(--color-alert)] "
-            : topPick
-              ? "shadow-[inset_2px_0_0_0_var(--color-deal)] "
-              : "")
+          : topPick
+            ? "shadow-[inset_2px_0_0_0_var(--color-deal)] "
+            : "")
       }
     >
       {/* 未读圆点 + 纯数字评分 */}

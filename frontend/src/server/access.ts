@@ -40,7 +40,7 @@ const DEFAULT_ONBOARDING_CONTENT = [
   "先过规则初筛与统一屏蔽词，再由 AI 语义定级分流，最后按你的规则推送到 Telegram。",
   "",
   "· 不登录也能浏览全部公开内容，「不想看 / 收藏 / 已读」只存在你自己的浏览器里，不会影响别人。",
-  "· 用 LINUX DO 登录后可跨设备同步个人偏好，还能绑定自己的 Telegram Bot，按个人规则收推送。",
+  "· 注册并登录账号后可跨设备同步个人收藏、屏蔽、热榜标签页，还能绑定自己的推送渠道按个人规则接收通知。",
   "· 每条资源都带原始链接，兑换码与截止时间请自行核对，本站只做聚合与筛选，不对第三方活动的有效性负责。",
 ].join("\n");
 
@@ -277,21 +277,62 @@ export function redeemInviteCode(code: string, userId: number): RedeemResult {
   });
 }
 
+export type AuthProvider = "local" | "linuxdo" | "github";
+
+export type FullUserRow = {
+  id: number;
+  linuxdo_id: number;
+  username: string;
+  username_lower: string | null;
+  name: string | null;
+  avatar_url: string | null;
+  trust_level: number;
+  disabled: number;
+  rss_token: string;
+  invited_by_id: number | null;
+  auth_provider: AuthProvider;
+  password_hash: string | null;
+  created_at: string;
+  last_login_at: string;
+};
+
 /** 这个 LINUX DO 账号是否已经在等待补邀请码（重进时不重复建号） */
 export function findUserByLinuxdoId(linuxdoId: number) {
-  return get<{
-    id: number;
-    linuxdo_id: number;
-    username: string;
-    name: string | null;
-    avatar_url: string | null;
-    trust_level: number;
-    disabled: number;
-    rss_token: string;
-    invited_by_id: number | null;
-    created_at: string;
-    last_login_at: string;
-  }>("SELECT * FROM users WHERE linuxdo_id = ?", linuxdoId);
+  return get<FullUserRow>("SELECT * FROM users WHERE linuxdo_id = ?", linuxdoId);
+}
+
+export function findLocalUserByUsername(username: string): FullUserRow | undefined {
+  const normalized = username.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return get<FullUserRow>(
+    "SELECT * FROM users WHERE auth_provider = 'local' AND username_lower = ?",
+    normalized,
+  );
+}
+
+export function findUserById(id: number): FullUserRow | undefined {
+  if (!Number.isSafeInteger(id) || id < 1) return undefined;
+  return get<FullUserRow>("SELECT * FROM users WHERE id = ?", id);
+}
+
+/** 更新本地账号密码；revokeKeepSessionId 传 null 时清空该用户全部登录态，传当前 sid 时只保留当前会话 */
+export function updateUserPassword(
+  userId: number,
+  passwordHash: string,
+  revokeKeepSessionId?: string | null,
+): boolean {
+  const res = run(
+    "UPDATE users SET password_hash = ? WHERE id = ? AND auth_provider = 'local'",
+    passwordHash,
+    userId,
+  );
+  if (Number(res.changes) === 0) return false;
+  if (revokeKeepSessionId === null) {
+    run("DELETE FROM sessions WHERE user_id = ?", userId);
+  } else if (typeof revokeKeepSessionId === "string" && revokeKeepSessionId) {
+    run("DELETE FROM sessions WHERE user_id = ? AND id != ?", userId, revokeKeepSessionId);
+  }
+  return true;
 }
 
 export type AdminUserRow = {
@@ -301,6 +342,7 @@ export type AdminUserRow = {
   name: string | null;
   avatar_url: string | null;
   trust_level: number;
+  auth_provider: AuthProvider;
   disabled: number;
   created_at: string;
   last_login_at: string;
@@ -311,8 +353,9 @@ export type AdminUserRow = {
 
 export function listUsers(limit = 200): AdminUserRow[] {
   return all<AdminUserRow>(
-    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level, u.disabled,
-            u.created_at, u.last_login_at,
+    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level,
+            COALESCE(u.auth_provider, CASE WHEN u.linuxdo_id < 0 THEN 'github' ELSE 'linuxdo' END) AS auth_provider,
+            u.disabled, u.created_at, u.last_login_at,
             COALESCE(s.hidden, 0) AS hidden,
             COALESCE(s.starred, 0) AS starred,
             COALESCE(p.enabled, 0) AS push_enabled

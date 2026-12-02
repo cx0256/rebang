@@ -31,6 +31,7 @@ import { KIND_LABEL, OBTAIN_LABEL, categoryLabel, timeAgo } from "../lib/sources
 import { AI_PROVIDER_LABELS, inferAiProvider } from "../../../shared/ai-models.ts";
 import type { AiFailoverNotice, AiLearningOverview, AiModelPreset, AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, PublicAiModelProfile, Source } from "../types.ts";
 import { t } from "../lib/i18n.ts";
+import { AiModelPicker } from "./AiModelPicker.tsx";
 
 const STAGE_META: Record<AiStage, { label: string; cls: string }> = {
   sync: { label: t("推送前同步"), cls: "bg-brand-subtle text-accent border-brand-border" },
@@ -1226,22 +1227,15 @@ export function AiPanel({
             {profiles.length > 0 && (
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface-hover px-2 py-1 text-[12px]">
                 <span className="text-[11px] font-medium text-ink-500">{t("当前模型")}</span>
-                <select
-                  value={form.activeProfileId || s.activeProfileId || ""}
+                <AiModelPicker
+                  profiles={profiles}
+                  activeId={form.activeProfileId || s.activeProfileId || ""}
                   disabled={Boolean(switchingProfileId)}
-                  onChange={(e) => void switchToProfile(e.target.value)}
-                  aria-label={t("切换当前 AI 模型")}
-                  className="max-w-[200px] rounded bg-transparent pr-1 font-medium text-ink-900 outline-none"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                      {p.autoFallbackOnError ? " ⇄" : ""}
-                      {p.health ? " [异常]" : ""}
-                      {p.hasKey ? "" : "（未配 Key）"}
-                    </option>
-                  ))}
-                </select>
+                  onSelect={(id) => void switchToProfile(id)}
+                  ariaLabel={t("切换当前 AI 模型")}
+                  compact
+                  align="right"
+                />
                 {switchingProfileId && <Loader2 size={12} className="animate-spin text-accent" />}
               </div>
             )}

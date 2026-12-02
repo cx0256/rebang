@@ -4,6 +4,7 @@ import { createHttp } from "./http.ts";
 import { config } from "./config.ts";
 import { get as dbGet, run as dbRun } from "./db.ts";
 import { resolveIdentity } from "./auth.ts";
+import { limitUserAction } from "./security.ts";
 import { detectCookieSiteFromHost, getCookieHeaderForSite } from "./cookie-store.ts";
 
 export type RebangCategory = "social" | "tech" | "finance" | "news" | "entertainment";
@@ -1474,7 +1475,7 @@ function resolveRebangConfigKey(c?: Context): string {
   if (!c) return REBANG_CONFIG_KEY;
   try {
     const id = resolveIdentity(c);
-    if (id.siteMode === "public" && id.user) {
+    if (id.user) {
       return `${REBANG_CONFIG_KEY}:u:${id.user.id}`;
     }
   } catch {
@@ -1485,8 +1486,7 @@ function resolveRebangConfigKey(c?: Context): string {
 
 function isRebangAdmin(c: Context): boolean {
   try {
-    const id = resolveIdentity(c);
-    return id.isAdmin || (!config.adminToken && !id.adminLocked);
+    return resolveIdentity(c).isAdmin;
   } catch {
     return false;
   }
@@ -1506,10 +1506,26 @@ function sanitizeRebangConfigForViewer(cfg: RebangUserConfig, isAdmin: boolean):
   };
 }
 
+/** 读取全站自定义 API 源（仅管理员维护，永不落盘到普通用户的个人配置行中） */
+function loadGlobalCustomSources(): RebangCustomSource[] {
+  try {
+    const row = dbGet<{ value: string }>("SELECT value FROM settings WHERE key = ?", REBANG_CONFIG_KEY);
+    if (!row?.value) return [];
+    const parsed = JSON.parse(row.value) as Partial<RebangUserConfig>;
+    return Array.isArray(parsed.customSources)
+      ? parsed.customSources.filter((s): s is RebangCustomSource => Boolean(s && typeof s.id === "string" && typeof s.apiUrl === "string"))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadRebangUserConfig(configKey: string = REBANG_CONFIG_KEY): RebangUserConfig {
+  const isPersonal = configKey !== REBANG_CONFIG_KEY;
+  const globalCustomSources = isPersonal ? loadGlobalCustomSources() : null;
   try {
     let row = dbGet<{ value: string }>("SELECT value FROM settings WHERE key = ?", configKey);
-    if (!row?.value && configKey !== REBANG_CONFIG_KEY) {
+    if (!row?.value && isPersonal) {
       row = dbGet<{ value: string }>("SELECT value FROM settings WHERE key = ?", REBANG_CONFIG_KEY);
     }
     if (!row?.value) {
@@ -1520,13 +1536,15 @@ function loadRebangUserConfig(configKey: string = REBANG_CONFIG_KEY): RebangUser
         allPlatformOrder: [],
         customTabs: [],
         subBoards: [],
-        customSources: [],
+        customSources: globalCustomSources ?? [],
       };
     }
     const parsed = JSON.parse(row.value) as Partial<RebangUserConfig>;
-    const customSources: RebangCustomSource[] = Array.isArray(parsed.customSources)
-      ? parsed.customSources.filter((s): s is RebangCustomSource => Boolean(s && typeof s.id === "string" && typeof s.apiUrl === "string"))
-      : [];
+    const customSources: RebangCustomSource[] = isPersonal
+      ? (globalCustomSources ?? [])
+      : Array.isArray(parsed.customSources)
+        ? parsed.customSources.filter((s): s is RebangCustomSource => Boolean(s && typeof s.id === "string" && typeof s.apiUrl === "string"))
+        : [];
     const subBoards = normalizeSubBoards(parsed.subBoards);
     const extraSet = new Set<string>([...customSources.map((s) => s.id), ...subBoards.map((s) => s.id)]);
     const favoritePlatforms = normalizePlatformIdList(parsed.favoritePlatforms, extraSet);
@@ -1549,33 +1567,42 @@ function loadRebangUserConfig(configKey: string = REBANG_CONFIG_KEY): RebangUser
       allPlatformOrder: [],
       customTabs: [],
       subBoards: [],
-      customSources: [],
+      customSources: globalCustomSources ?? [],
     };
   }
 }
 
 function saveRebangUserConfig(next: RebangUserConfig, configKey: string = REBANG_CONFIG_KEY): RebangUserConfig {
+  const isPersonal = configKey !== REBANG_CONFIG_KEY;
+  const effectiveCustomSources = isPersonal ? loadGlobalCustomSources() : next.customSources;
   const subBoards = normalizeSubBoards(next.subBoards);
-  const extraSet = new Set<string>([...next.customSources.map((s) => s.id), ...subBoards.map((s) => s.id)]);
+  const extraSet = new Set<string>([...effectiveCustomSources.map((s) => s.id), ...subBoards.map((s) => s.id)]);
   const customTabs = normalizeCustomTabs(next.customTabs, extraSet);
-  const clean: RebangUserConfig = {
+  const base = {
     tabOrder: normalizeTabOrder(next.tabOrder, customTabs),
     tabViewModes: normalizeTabViewModes(next.tabViewModes, customTabs),
     favoritePlatforms: normalizePlatformIdList(next.favoritePlatforms, extraSet),
     allPlatformOrder: normalizePlatformIdList(next.allPlatformOrder, extraSet),
     customTabs,
     subBoards,
-    customSources: next.customSources,
+  };
+  const persisted: RebangUserConfig = {
+    ...base,
+    // 个人配置行永远不保存管理员的自定义 API 源（防止凭据复制或普通用户注入）
+    customSources: isPersonal ? [] : effectiveCustomSources,
   };
   const now = new Date().toISOString();
   dbRun(
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     configKey,
-    JSON.stringify(clean),
+    JSON.stringify(persisted),
     now,
   );
-  return clean;
+  return {
+    ...base,
+    customSources: effectiveCustomSources,
+  };
 }
 
 function getByPath(obj: unknown, path: string): unknown {
@@ -1765,7 +1792,10 @@ async function fetchPlatform(
   }
 
   const now = Date.now();
-  const cached = cache.get(id);
+  const cacheKey = subBoard
+    ? `${id}|${subBoard.params.sort ?? "hot"}|${subBoard.params.hidePinned !== false ? "1" : "0"}`
+    : id;
+  const cached = cache.get(cacheKey);
   if (!forceRefresh && cached && cached.expiresAt > now) {
     return {
       ...meta,
@@ -1795,7 +1825,7 @@ async function fetchPlatform(
   try {
     const items = await fetcher();
     const updatedAt = new Date().toISOString();
-    cache.set(id, {
+    cache.set(cacheKey, {
       items,
       updatedAt,
       expiresAt: now + CACHE_TTL_MS,
@@ -1818,7 +1848,7 @@ async function fetchPlatform(
       };
     }
     const updatedAt = new Date().toISOString();
-    cache.set(id, {
+    cache.set(cacheKey, {
       items: [],
       updatedAt,
       expiresAt: now + 60_000,
@@ -2783,6 +2813,14 @@ export function registerRebangRoutes(app: Hono): void {
     return c.json(sanitizeRebangConfigForViewer(loadRebangUserConfig(resolveRebangConfigKey(c)), isRebangAdmin(c)));
   });
 
+  const clearPlatformCache = (platformId: string) => {
+    cache.delete(platformId);
+    const prefix = `${platformId}|`;
+    for (const k of cache.keys()) {
+      if (k.startsWith(prefix)) cache.delete(k);
+    }
+  };
+
   app.put("/api/rebang/config", async (c) => {
     const configKey = resolveRebangConfigKey(c);
     const body = (await c.req.json().catch(() => ({}))) as Partial<RebangUserConfig>;
@@ -2812,7 +2850,7 @@ export function registerRebangRoutes(app: Hono): void {
       },
       configKey,
     );
-    return c.json(updated);
+    return c.json(sanitizeRebangConfigForViewer(updated, isRebangAdmin(c)));
   });
 
   app.get("/api/rebang/providers", (c) => {
@@ -2833,6 +2871,11 @@ export function registerRebangRoutes(app: Hono): void {
   });
 
   app.post("/api/rebang/sub-boards/test", async (c) => {
+    const id = resolveIdentity(c);
+    if (id.user && !isRebangAdmin(c)) {
+      const limited = limitUserAction(c, id.user.id, "rebang-subboard-test", 10, 60_000);
+      if (limited) return limited;
+    }
     const t0 = Date.now();
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -2896,8 +2939,8 @@ export function registerRebangRoutes(app: Hono): void {
         },
         configKey,
       );
-      cache.delete(subBoard.id);
-      return c.json({ subBoard, config: saved }, existsIdx >= 0 ? 200 : 201);
+      clearPlatformCache(subBoard.id);
+      return c.json({ subBoard, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) }, existsIdx >= 0 ? 200 : 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -2916,8 +2959,8 @@ export function registerRebangRoutes(app: Hono): void {
       const updatedBoard = normalizeSubBoardInput(body, existing);
       const subBoards = current.subBoards.map((s) => (s.id === id ? updatedBoard : s));
       const saved = saveRebangUserConfig({ ...current, subBoards }, configKey);
-      cache.delete(id);
-      return c.json({ subBoard: updatedBoard, config: saved });
+      clearPlatformCache(id);
+      return c.json({ subBoard: updatedBoard, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -2943,8 +2986,8 @@ export function registerRebangRoutes(app: Hono): void {
       },
       configKey,
     );
-    cache.delete(id);
-    return c.json({ ok: true, config: saved });
+    clearPlatformCache(id);
+    return c.json({ ok: true, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) });
   });
 
   app.post("/api/rebang/tabs", async (c) => {
@@ -2981,7 +3024,7 @@ export function registerRebangRoutes(app: Hono): void {
         },
         configKey,
       );
-      return c.json({ tab, config: saved }, 201);
+      return c.json({ tab, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -3032,7 +3075,7 @@ export function registerRebangRoutes(app: Hono): void {
         },
         configKey,
       );
-      return c.json({ tab: updatedTab, config: saved });
+      return c.json({ tab: updatedTab, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -3057,7 +3100,7 @@ export function registerRebangRoutes(app: Hono): void {
       },
       configKey,
     );
-    return c.json({ ok: true, config: saved });
+    return c.json({ ok: true, config: sanitizeRebangConfigForViewer(saved, isRebangAdmin(c)) });
   });
 
   app.post("/api/rebang/custom-sources/test", async (c) => {
@@ -3090,24 +3133,25 @@ export function registerRebangRoutes(app: Hono): void {
 
   app.post("/api/rebang/custom-sources", async (c) => {
     try {
-      const configKey = resolveRebangConfigKey(c);
       const body = (await c.req.json()) as Record<string, unknown>;
       const source = normalizeCustomSourceInput(body);
-      const current = loadRebangUserConfig(configKey);
-      const customSources = [...current.customSources, source];
-      const favoritePlatforms = current.favoritePlatforms.includes(source.id)
-        ? current.favoritePlatforms
-        : [...current.favoritePlatforms, source.id];
-      const saved = saveRebangUserConfig(
+      // 自定义 API 源始终属于全站配置（仅管理员可维护）
+      const globalCurrent = loadRebangUserConfig(REBANG_CONFIG_KEY);
+      const customSources = [...globalCurrent.customSources, source];
+      const favoritePlatforms = globalCurrent.favoritePlatforms.includes(source.id)
+        ? globalCurrent.favoritePlatforms
+        : [...globalCurrent.favoritePlatforms, source.id];
+      saveRebangUserConfig(
         {
-          ...current,
+          ...globalCurrent,
           customSources,
           favoritePlatforms,
         },
-        configKey,
+        REBANG_CONFIG_KEY,
       );
-      cache.delete(source.id);
-      return c.json({ source, config: saved }, 201);
+      clearPlatformCache(source.id);
+      const viewerConfig = loadRebangUserConfig(resolveRebangConfigKey(c));
+      return c.json({ source, config: sanitizeRebangConfigForViewer(viewerConfig, isRebangAdmin(c)) }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -3115,53 +3159,53 @@ export function registerRebangRoutes(app: Hono): void {
 
   app.put("/api/rebang/custom-sources/:id", async (c) => {
     try {
-      const configKey = resolveRebangConfigKey(c);
       const id = c.req.param("id");
-      const current = loadRebangUserConfig(configKey);
-      const existing = current.customSources.find((s) => s.id === id);
+      const globalCurrent = loadRebangUserConfig(REBANG_CONFIG_KEY);
+      const existing = globalCurrent.customSources.find((s) => s.id === id);
       if (!existing) {
         return c.json({ error: `未找到自定义数据源: ${id}` }, 404);
       }
       const body = (await c.req.json()) as Record<string, unknown>;
       const updatedSource = normalizeCustomSourceInput(body, existing);
-      const customSources = current.customSources.map((s) => (s.id === id ? updatedSource : s));
-      const saved = saveRebangUserConfig(
+      const customSources = globalCurrent.customSources.map((s) => (s.id === id ? updatedSource : s));
+      saveRebangUserConfig(
         {
-          ...current,
+          ...globalCurrent,
           customSources,
         },
-        configKey,
+        REBANG_CONFIG_KEY,
       );
-      cache.delete(id);
-      return c.json({ source: updatedSource, config: saved });
+      clearPlatformCache(id);
+      const viewerConfig = loadRebangUserConfig(resolveRebangConfigKey(c));
+      return c.json({ source: updatedSource, config: sanitizeRebangConfigForViewer(viewerConfig, isRebangAdmin(c)) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
   app.delete("/api/rebang/custom-sources/:id", (c) => {
-    const configKey = resolveRebangConfigKey(c);
     const id = c.req.param("id");
-    const current = loadRebangUserConfig(configKey);
-    const exists = current.customSources.some((s) => s.id === id);
+    const globalCurrent = loadRebangUserConfig(REBANG_CONFIG_KEY);
+    const exists = globalCurrent.customSources.some((s) => s.id === id);
     if (!exists) {
       return c.json({ error: `未找到自定义数据源: ${id}` }, 404);
     }
-    const saved = saveRebangUserConfig(
+    saveRebangUserConfig(
       {
-        ...current,
-        customSources: current.customSources.filter((s) => s.id !== id),
-        favoritePlatforms: current.favoritePlatforms.filter((pid) => pid !== id),
-        allPlatformOrder: current.allPlatformOrder.filter((pid) => pid !== id),
-        customTabs: current.customTabs.map((t) => ({
+        ...globalCurrent,
+        customSources: globalCurrent.customSources.filter((s) => s.id !== id),
+        favoritePlatforms: globalCurrent.favoritePlatforms.filter((pid) => pid !== id),
+        allPlatformOrder: globalCurrent.allPlatformOrder.filter((pid) => pid !== id),
+        customTabs: globalCurrent.customTabs.map((t) => ({
           ...t,
           platforms: t.platforms.filter((pid) => pid !== id),
         })),
       },
-      configKey,
+      REBANG_CONFIG_KEY,
     );
-    cache.delete(id);
-    return c.json({ ok: true, config: saved });
+    clearPlatformCache(id);
+    const viewerConfig = loadRebangUserConfig(resolveRebangConfigKey(c));
+    return c.json({ ok: true, config: sanitizeRebangConfigForViewer(viewerConfig, isRebangAdmin(c)) });
   });
 
   app.get("/api/rebang/platforms", (c) => {
@@ -3178,7 +3222,8 @@ export function registerRebangRoutes(app: Hono): void {
       };
     });
     const subBoards = userConfig.subBoards.map((s) => {
-      const cached = cache.get(s.id);
+      const subCacheKey = `${s.id}|${s.params.sort ?? "hot"}|${s.params.hidePinned !== false ? "1" : "0"}`;
+      const cached = cache.get(subCacheKey) ?? cache.get(s.id);
       return {
         ...subBoardToMeta(s),
         cachedCount: cached?.items.length ?? 0,
@@ -3265,6 +3310,164 @@ export function registerRebangRoutes(app: Hono): void {
       totalBoards: boards.length,
       totalItems,
       updatedAt: new Date().toISOString(),
+    });
+  });
+
+  let rebangWarmupPromise: Promise<void> | null = null;
+  const triggerRebangWarmup = (
+    ids: string[],
+    customMap: Map<string, RebangCustomSource>,
+    subBoardMap: Map<string, RebangSubBoard>,
+  ): Promise<void> => {
+    if (!rebangWarmupPromise) {
+      rebangWarmupPromise = Promise.allSettled(
+        ids.map((id) => fetchPlatform(id, false, customMap, subBoardMap)),
+      )
+        .then(() => undefined)
+        .finally(() => {
+          rebangWarmupPromise = null;
+        });
+    }
+    return rebangWarmupPromise;
+  };
+
+  app.get("/api/rebang/search", async (c) => {
+    const rawQ = (c.req.query("q") || "").trim().slice(0, 300);
+    const limit = Math.min(Math.max(Math.floor(Number(c.req.query("limit") ?? 8)) || 8, 1), 30);
+    const warm = c.req.query("warm") === "1";
+
+    const userConfig = loadRebangUserConfig(resolveRebangConfigKey(c));
+    const customMap = new Map(userConfig.customSources.map((s) => [s.id, s]));
+    const subBoardMap = new Map(userConfig.subBoards.map((s) => [s.id, s]));
+
+    const builtInIds = REBANG_PLATFORMS.filter((p) => p.defaultEnabled).map((p) => p.id);
+    const subBoardIds = userConfig.subBoards.filter((s) => s.enabled).map((s) => s.id);
+    const customIds = userConfig.customSources.filter((s) => s.enabled).map((s) => s.id);
+    const targetIds = Array.from(
+      new Set(applyAllPlatformOrder([...builtInIds, ...subBoardIds, ...customIds], userConfig.allPlatformOrder)),
+    );
+
+    if (!rawQ) {
+      return c.json({
+        q: "",
+        total: 0,
+        cachedBoards: 0,
+        totalBoards: targetIds.length,
+        warming: false,
+        items: [],
+      });
+    }
+
+    const resolveMetaAndKey = (id: string) => {
+      const subBoard = subBoardMap.get(id);
+      const custom = customMap.get(id);
+      const meta = PLATFORM_MAP.get(id) ?? (custom ? customSourceToMeta(custom) : subBoard ? subBoardToMeta(subBoard) : null);
+      if (!meta) return null;
+      const cacheKey = subBoard
+        ? `${id}|${subBoard.params.sort ?? "hot"}|${subBoard.params.hidePinned !== false ? "1" : "0"}`
+        : id;
+      return { meta, cacheKey };
+    };
+
+    const countCached = () => {
+      let n = 0;
+      for (const id of targetIds) {
+        const entry = resolveMetaAndKey(id);
+        if (!entry) continue;
+        const cached = cache.get(entry.cacheKey);
+        if (cached && cached.items.length > 0) n += 1;
+      }
+      return n;
+    };
+
+    let cachedBoards = countCached();
+    let warming = false;
+    if (cachedBoards === 0 && warm && targetIds.length > 0) {
+      const p = triggerRebangWarmup(targetIds, customMap, subBoardMap);
+      await Promise.race([p, new Promise<void>((resolve) => setTimeout(resolve, 1800))]);
+      cachedBoards = countCached();
+      warming = rebangWarmupPromise !== null;
+    } else if (rebangWarmupPromise !== null) {
+      warming = true;
+    }
+
+    const tokens = rawQ.split(/\s+/).filter(Boolean);
+    const includes: string[] = [];
+    const excludes: string[] = [];
+    for (const tok of tokens) {
+      if (tok.startsWith("-") && tok.length > 1) {
+        excludes.push(tok.slice(1).toLowerCase());
+      } else {
+        includes.push(tok.toLowerCase());
+      }
+    }
+
+    if (includes.length === 0) {
+      return c.json({
+        q: rawQ,
+        total: 0,
+        cachedBoards,
+        totalBoards: targetIds.length,
+        warming,
+        items: [],
+      });
+    }
+
+    const matches: Array<{
+      id: string;
+      title: string;
+      desc?: string;
+      url: string;
+      hot?: string;
+      boardId: string;
+      boardName: string;
+      boardColor: string;
+      boardCategory: string;
+      rank: number;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const id of targetIds) {
+      const entry = resolveMetaAndKey(id);
+      if (!entry) continue;
+      const cached = cache.get(entry.cacheKey);
+      if (!cached || cached.items.length === 0) continue;
+      const { meta } = entry;
+      const boardNameLower = meta.name.toLowerCase();
+
+      for (let i = 0; i < cached.items.length; i++) {
+        const it = cached.items[i]!;
+        const haystack = `${it.title}\n${it.desc ?? ""}\n${boardNameLower}`.toLowerCase();
+        if (!includes.every((w) => haystack.includes(w))) continue;
+        if (excludes.some((w) => haystack.includes(w))) continue;
+
+        const dedupKey = `${meta.id}:${it.url || it.title}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+
+        matches.push({
+          id: it.id || `${meta.id}-${i}`,
+          title: it.title,
+          desc: it.desc,
+          url: it.url,
+          hot: it.hot !== undefined && it.hot !== null ? String(it.hot) : undefined,
+          boardId: meta.id,
+          boardName: meta.name,
+          boardColor: meta.color,
+          boardCategory: meta.category,
+          rank: i + 1,
+        });
+      }
+    }
+
+    matches.sort((a, b) => a.rank - b.rank);
+    return c.json({
+      q: rawQ,
+      total: matches.length,
+      cachedBoards,
+      totalBoards: targetIds.length,
+      warming,
+      items: matches.slice(0, limit),
     });
   });
 

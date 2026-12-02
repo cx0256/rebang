@@ -577,6 +577,8 @@ export type OfflineAiStats = {
   total: number;
   kept: number;
   urgentCount: number;
+  /** 近 24 小时新发布的紧急神车数（用于前端轻提示，避免历史累计数字失真） */
+  urgentRecentCount: number;
   highCount: number;
   dailyCount: number;
   lowPriceCount: number;
@@ -638,6 +640,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
   const activeChannelSet = new Set<DealChannel>(activeChannels);
   const lowPriceOnly = Boolean(filter.lowPriceOnly);
   const userId = filter.userId ?? null;
+  const recentCutoff = new Date(Date.now() - 24 * 3_600_000).toISOString();
 
   // 若存在 P1/P2/P3/P4 分层调级覆盖，基于有效档位做精确内存统计（<8ms，确保胶囊数字与列表 100% 一致）
   if (hasActiveTierOverrides(userId)) {
@@ -656,9 +659,12 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
       deal_channel: string | null;
       product_key: string | null;
       price_signal: string | null;
+      published_at: string | null;
+      first_seen_at: string;
     }>(
       `SELECT id, status, title, SUBSTR(summary, 1, 240) AS summary, category, kind, ai_keep, ai_quality,
-              obtain, deal_tier, deal_platform, deal_channel, product_key, price_signal
+              obtain, deal_tier, deal_platform, deal_channel, product_key, price_signal,
+              published_at, first_seen_at
          FROM items
         WHERE category = 'offline' AND (status = 'active' OR (status = 'ignored' AND ai_keep = 0))`,
     );
@@ -701,6 +707,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     let total = 0;
     let kept = 0;
     let urgentCount = 0;
+    let urgentRecentCount = 0;
     let highCount = 0;
     let dailyCount = 0;
     let lowPriceCount = 0;
@@ -734,7 +741,10 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
           if (isLow) lowPriceCount += 1;
           if (!lowPriceOnly || isLow) {
             kept += 1;
-            if (effTier === "urgent") urgentCount += 1;
+            if (effTier === "urgent") {
+              urgentCount += 1;
+              if ((r.published_at ?? r.first_seen_at) >= recentCutoff) urgentRecentCount += 1;
+            }
             if (effTier === "urgent" || effTier === "high") highCount += 1;
             if (effTier === "daily" || effTier === null) dailyCount += 1;
             if (effTier === "urgent" || effTier === "high" || Number(r.ai_quality ?? 0) >= 4) highValue += 1;
@@ -771,6 +781,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
       total,
       kept,
       urgentCount,
+      urgentRecentCount,
       highCount,
       dailyCount,
       lowPriceCount,
@@ -807,6 +818,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     total: number;
     kept: number;
     urgent_count: number;
+    urgent_recent_count: number;
     high_count: number;
     daily_count: number;
     low_price_count: number;
@@ -819,6 +831,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     `SELECT COUNT(*) AS total,
             SUM(CASE WHEN status = 'active' AND ai_keep = 1 ${lpCond} THEN 1 ELSE 0 END) AS kept,
             SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND deal_tier = 'urgent' ${lpCond} THEN 1 ELSE 0 END) AS urgent_count,
+            SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND deal_tier = 'urgent' AND COALESCE(published_at, first_seen_at) >= ? ${lpCond} THEN 1 ELSE 0 END) AS urgent_recent_count,
             SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND deal_tier IN ('urgent', 'high') ${lpCond} THEN 1 ELSE 0 END) AS high_count,
             SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND (deal_tier = 'daily' OR deal_tier IS NULL) ${lpCond} THEN 1 ELSE 0 END) AS daily_count,
             SUM(CASE WHEN status = 'active' AND ai_keep = 1 AND price_signal IN ('record_low','great_deal') THEN 1 ELSE 0 END) AS low_price_count,
@@ -829,6 +842,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
             MAX(id) AS latest_id
        FROM items
       WHERE ${baseWhere.join(" AND ")}`,
+    recentCutoff,
     ...baseParams,
   );
 
@@ -890,6 +904,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     total: Number(row?.total ?? 0),
     kept: Number(row?.kept ?? 0),
     urgentCount: Number(row?.urgent_count ?? 0),
+    urgentRecentCount: Number(row?.urgent_recent_count ?? 0),
     highCount: Number(row?.high_count ?? 0),
     dailyCount: Number(row?.daily_count ?? 0),
     lowPriceCount: Number(row?.low_price_count ?? 0),

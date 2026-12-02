@@ -10,10 +10,12 @@ import { applyChannelQuery } from "../shared/channel-query.ts";
 import { TitleDeduper } from "./enrich/dedup.ts";
 import { aiEnabled, config, pushEnabled } from "./config.ts";
 import { getCookieSettings, toPublicCookieStatus, updateCookieSettings, type CookieSiteKey } from "./cookie-store.ts";
-import { identityOf, loadUserStates, registerAuthRoutes, resolveIdentity, userByRssToken } from "./auth.ts";
+import { identityOf, loadUserStates, registerAuthRoutes, resolveIdentity, saveUserPreferences, userByRssToken, validatePassword } from "./auth.ts";
+import { hashPassword } from "./crypto.ts";
 import {
   createInviteCodes,
   deleteInviteCode,
+  findUserById,
   getAccessControl,
   getOnboarding,
   listInviteCodes,
@@ -22,6 +24,7 @@ import {
   saveOnboarding,
   setUserDisabled,
   toggleInviteCode,
+  updateUserPassword,
   countUsers,
 } from "./access.ts";
 import {
@@ -284,9 +287,13 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
  * items 表里的 starred / read_at 是自建站的全局状态，公开站不能拿来给用户看，
  * 否则 A 的收藏会显示成 B 的收藏。
  */
-function applyUserStates<T extends { id: number; starred: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
+function applyUserStates<T extends { id: number; starred: boolean; read: boolean }>(
+  list: T[],
+  userId: number | null,
+  publicMode: boolean = isPublicSite,
+): T[] {
   if (!list.length) return list;
-  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, read: false })) : list;
+  if (!userId) return publicMode ? list.map((item) => ({ ...item, starred: false, read: false })) : list;
   const states = loadUserStates(
     userId,
     list.map((x) => x.id),
@@ -870,6 +877,19 @@ export function registerApi(app: Hono) {
       return c.json({ error: "需要管理密码", needAuth: true }, 401);
     }
 
+    // 热榜个人配置接口：登录用户仅可读写自己的标签页、平台排序与 NGA 分区；
+    // 自定义 API 源（/api/rebang/custom-sources*）始终严格限制为管理员权限（防 SSRF）。
+    const isPersonalRebangWrite =
+      (method === "PUT" && path === "/api/rebang/config") ||
+      (method === "POST" && path === "/api/rebang/tabs") ||
+      ((method === "PUT" || method === "DELETE") && path.startsWith("/api/rebang/tabs/")) ||
+      (method === "POST" && (path === "/api/rebang/sub-boards" || path === "/api/rebang/sub-boards/test")) ||
+      ((method === "PUT" || method === "DELETE") && path.startsWith("/api/rebang/sub-boards/"));
+    if (isPersonalRebangWrite && identity.user) {
+      if (identity.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+      return next();
+    }
+
     if (method === "GET" && (PUBLIC_GET_EXACT.has(path) || PUBLIC_GET_PREFIX.some((p) => path.startsWith(p)))) {
       return next();
     }
@@ -885,6 +905,9 @@ export function registerApi(app: Hono) {
       return c.json({ error: "站点未配置 ADMIN_TOKEN，管理区已锁定", needAuth: true, adminLocked: true }, 403);
     }
     if (!config.adminToken) {
+      if (identity.user) {
+        return c.json({ error: "当前登录为普通账号，无站点管理权限", needAuth: true }, 403);
+      }
       if (!warnedNoAdminToken) {
         console.warn("[auth] 未设置 ADMIN_TOKEN，管理接口对所有访问者开放");
         warnedNoAdminToken = true;
@@ -898,7 +921,14 @@ export function registerApi(app: Hono) {
 
   app.get("/api/auth/check", (c) => {
     const id = identityOf(c);
-    return c.json({ ok: true, protected: Boolean(config.adminToken) || id.adminLocked, isAdmin: id.isAdmin, adminLocked: id.adminLocked, adminHostAllowed: adminHostAllowed(c) });
+    return c.json({
+      ok: true,
+      protected: Boolean(config.adminToken) || id.adminLocked,
+      isAdmin: id.isAdmin,
+      adminLocked: id.adminLocked,
+      adminHostAllowed: adminHostAllowed(c),
+      hasUserSession: Boolean(id.user),
+    });
   });
 
   app.get("/api/items", (c) => {
@@ -999,6 +1029,7 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
           };
         }),
         scope.userId,
+        scope.publicMode,
       );
     };
 
@@ -1145,7 +1176,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const rows = all<ItemRow>(`SELECT * FROM items ${clause} ORDER BY ${order} LIMIT 300`, ...params);
 
     if (format === "json") {
-      return c.json({ count: rows.length, items: applyUserStates(rows.map((r) => shape(r, subKeywords)), viewer.user?.id ?? null) });
+      return c.json({ count: rows.length, items: applyUserStates(rows.map((r) => shape(r, subKeywords)), viewer.user?.id ?? null, viewer.siteMode === "public") });
     }
     const lines = [`# 资源雷达导出 (${new Date().toISOString().slice(0, 10)}) · ${rows.length} 条`, ""];
     for (const r of rows) {
@@ -1171,7 +1202,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const subKeywords =
       id.siteMode === "public" ? pubUser !== null ? loadUserSubscriptions(pubUser) : []
         : all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
-    const shaped = applyUserStates([shape(row, subKeywords)], pubUser)[0];
+    const shaped = applyUserStates([shape(row, subKeywords)], pubUser, id.siteMode === "public")[0];
     return c.json({
       ...shaped,
       deal_tier: tierResolution ? tierResolution.effectiveTier : shaped?.deal_tier,
@@ -1855,6 +1886,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         total: stats.kept,
         kept: stats.kept,
         urgentCount: stats.urgentCount,
+        urgentRecentCount: stats.urgentRecentCount,
         highCount: stats.highCount,
         dailyCount: stats.dailyCount,
         lowPriceCount: stats.lowPriceCount,
@@ -2195,6 +2227,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       items: applyUserStates(
         items.map((r) => shape(r, subKeywords)),
         id.siteMode === "public" ? (id.user?.id ?? null) : null,
+        id.siteMode === "public",
       ),
     });
   });
@@ -2540,7 +2573,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/admin/overview", async (c) => {
     const info = await getBuildInfo();
     return c.json({
-      siteMode,
+      siteMode: identityOf(c).siteMode,
       build: info,
       access: getAccessControl(),
       onboarding: getOnboarding(),
@@ -2551,6 +2584,21 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/admin/access", (c) => c.json({ access: getAccessControl() }));
+
+  app.patch("/api/preferences", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { offlineTierFilter?: unknown } | null;
+    if (!body) return c.json({ error: "请求体无效" }, 400);
+    if (
+      body.offlineTierFilter !== undefined &&
+      body.offlineTierFilter !== "all" &&
+      body.offlineTierFilter !== "high" &&
+      body.offlineTierFilter !== "urgent"
+    ) {
+      return c.json({ error: "offlineTierFilter 必须是 all / high / urgent" }, 400);
+    }
+    const preferences = saveUserPreferences(null, body);
+    return c.json({ ok: true, preferences });
+  });
 
   app.patch("/api/admin/access", async (c) => {
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
@@ -2596,6 +2644,21 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const body = (await c.req.json().catch(() => ({}))) as { disabled?: boolean };
     if (typeof body.disabled !== "boolean") return c.json({ error: "disabled required" }, 400);
     const ok = setUserDisabled(Number(c.req.param("id")), body.disabled);
+    return c.json({ ok });
+  });
+
+  app.post("/api/admin/users/:id/reset-password", async (c) => {
+    const targetId = Number(c.req.param("id"));
+    const target = findUserById(targetId);
+    if (!target) return c.json({ error: "用户不存在" }, 404);
+    if (target.auth_provider !== "local") {
+      return c.json({ error: "仅支持重置站内账号密码" }, 400);
+    }
+    const body = (await c.req.json().catch(() => null)) as { newPassword?: unknown } | null;
+    const pCheck = validatePassword(body?.newPassword);
+    if (!pCheck.ok) return c.json({ error: pCheck.error }, 400);
+    const nextHash = hashPassword(pCheck.value);
+    const ok = updateUserPassword(targetId, nextHash, null);
     return c.json({ ok });
   });
 

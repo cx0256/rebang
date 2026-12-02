@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { all, get, run } from "./db.ts";
+import { all, get, run, txImmediate } from "./db.ts";
 import {
   adminLocked,
   config,
@@ -11,15 +11,27 @@ import {
   siteMode,
 } from "./config.ts";
 import { createHttp } from "./http.ts";
-import { randomToken, signToken, timingSafeEqualStr, verifySignedToken } from "./crypto.ts";
+import {
+  dummyPasswordHash,
+  hashPassword,
+  randomToken,
+  signToken,
+  timingSafeEqualStr,
+  verifyPassword,
+  verifySignedToken,
+} from "./crypto.ts";
 import { adminHostAllowed } from "./security.ts";
 import {
   admissionBlocked,
+  findLocalUserByUsername,
+  findUserById,
   findUserByLinuxdoId,
   getAccessControl,
   getOnboarding,
   redeemInviteCode,
+  updateUserPassword,
   type AccessControl,
+  type AuthProvider,
 } from "./access.ts";
 
 export const SESSION_COOKIE = "radar_session";
@@ -34,6 +46,7 @@ export type AuthUser = {
   name: string | null;
   avatarUrl: string | null;
   trustLevel: number;
+  authProvider: AuthProvider;
   rssToken: string;
   disabled: boolean;
 };
@@ -45,10 +58,18 @@ type UserRow = {
   name: string | null;
   avatar_url: string | null;
   trust_level: number;
+  auth_provider?: AuthProvider | null;
   disabled: number;
   rss_token: string;
   invited_by_id?: number | null;
 };
+
+function resolveProvider(row: Pick<UserRow, "auth_provider" | "linuxdo_id">): AuthProvider {
+  if (row.auth_provider === "local" || row.auth_provider === "github" || row.auth_provider === "linuxdo") {
+    return row.auth_provider;
+  }
+  return row.linuxdo_id < 0 ? "github" : "linuxdo";
+}
 
 function toAuthUser(row: UserRow): AuthUser {
   return {
@@ -58,9 +79,29 @@ function toAuthUser(row: UserRow): AuthUser {
     name: row.name,
     avatarUrl: row.avatar_url,
     trustLevel: row.trust_level,
+    authProvider: resolveProvider(row),
     rssToken: row.rss_token,
     disabled: row.disabled === 1,
   };
+}
+
+const USERNAME_RE = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{2,24}$/;
+
+export function validateUsername(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return { ok: false, error: "请输入用户名" };
+  if (!USERNAME_RE.test(value)) {
+    return { ok: false, error: "用户名需为 2-24 位中英文、数字、下划线或短横线" };
+  }
+  return { ok: true, value };
+}
+
+export function validatePassword(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  const value = typeof raw === "string" ? raw : "";
+  if (value.length < 6) return { ok: false, error: "密码长度至少 6 位" };
+  if (value.length > 128) return { ok: false, error: "密码长度不能超过 128 位" };
+  if (!value.trim()) return { ok: false, error: "密码不能全为空格" };
+  return { ok: true, value };
 }
 
 export type Identity = {
@@ -90,6 +131,9 @@ function isSecureRequest(c: Context): boolean {
 }
 
 export function createSession(c: Context, userId: number): void {
+  // 切换账号时清理浏览器携带的旧会话，避免残留旧用户会话记录
+  const prevSid = getCookie(c, SESSION_COOKIE);
+  if (prevSid) run("DELETE FROM sessions WHERE id = ?", prevSid);
   const id = randomToken(32);
   const now = new Date();
   run(
@@ -118,7 +162,7 @@ function userFromSession(c: Context): AuthUser | null {
   const sid = getCookie(c, SESSION_COOKIE);
   if (!sid) return null;
   const row = get<UserRow & { expires_at: string }>(
-    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level, u.disabled, u.rss_token, s.expires_at
+    `SELECT u.id, u.linuxdo_id, u.username, u.name, u.avatar_url, u.trust_level, u.auth_provider, u.disabled, u.rss_token, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.id = ?`,
     sid,
@@ -133,26 +177,35 @@ function userFromSession(c: Context): AuthUser | null {
 }
 
 /**
- * 解析请求身份。管理权限判定顺序：
- *   1. public 站没配 ADMIN_TOKEN → 一律不是管理员（管理区锁死）
- *   2. selfhost 且没配 ADMIN_TOKEN → 视为管理员（向后兼容旧部署）
- *   3. Bearer 与 ADMIN_TOKEN 定长摘要相等 → 管理员
- * 绝不因为「登录了 LINUX DO」而提权。
+ * 解析请求身份。管理权限判定顺序（管理员与普通用户会话严格互斥）：
+ *   1. 当前请求带有已登录的普通用户会话（radar_session）→ 一律不是管理员（既不继承无 ADMIN_TOKEN 的本机默认管理权，也不接受残留 Bearer Token）
+ *   2. public 站没配 ADMIN_TOKEN → 一律不是管理员（管理区锁死）
+ *   3. selfhost 且没配 ADMIN_TOKEN（且未登录普通账号）→ 视为管理员（向后兼容本机单人部署）
+ *   4. Bearer 与 ADMIN_TOKEN 定长摘要相等 → 管理员
+ * 绝不因为「登录了普通账号或 OAuth」而提权，也杜绝「切换为普通账号后仍残留管理权限」。
+ *
+ * 多用户数据隔离判定：
+ *   - 当站点配置为 public、管理员勾选了「开放登录入口」、或当前请求带有登录态时，
+ *     effectiveSiteMode 自动切为 "public"，确保每位用户数据严格按 user_id 隔离。
  */
 export function resolveIdentity(c: Context): Identity {
   const access = getAccessControl();
   const user = userFromSession(c);
+  const effectiveSiteMode: "selfhost" | "public" =
+    siteMode === "public" || access.loginEnabled || Boolean(user) ? "public" : "selfhost";
   const token = config.adminToken;
   let isAdmin = false;
-  if (!token) {
-    isAdmin = !adminLocked && adminHostAllowed(c);
-  } else {
-    const auth = c.req.header("authorization") ?? "";
-    const given = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    isAdmin = adminHostAllowed(c) && Boolean(given) && timingSafeEqualStr(given, token);
+  if (!user) {
+    if (!token) {
+      isAdmin = !adminLocked && adminHostAllowed(c);
+    } else {
+      const auth = c.req.header("authorization") ?? "";
+      const given = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      isAdmin = adminHostAllowed(c) && Boolean(given) && timingSafeEqualStr(given, token);
+    }
   }
   return {
-    siteMode,
+    siteMode: effectiveSiteMode,
     user,
     isAdmin,
     adminLocked,
@@ -265,29 +318,33 @@ async function fetchProfile(accessToken: string): Promise<LinuxdoProfile> {
   return profile;
 }
 
-function upsertUser(profile: LinuxdoProfile, invitedById: number | null): UserRow {
+function upsertUser(profile: LinuxdoProfile, invitedById: number | null, provider: AuthProvider = "linuxdo"): UserRow {
   const now = new Date().toISOString();
   const existing = findUserByLinuxdoId(profile.id);
   if (existing) {
     run(
-      "UPDATE users SET username = ?, name = ?, avatar_url = ?, trust_level = ?, last_login_at = ? WHERE id = ?",
+      "UPDATE users SET username = ?, username_lower = ?, name = ?, avatar_url = ?, trust_level = ?, auth_provider = ?, last_login_at = ? WHERE id = ?",
       profile.username,
+      profile.username.toLowerCase(),
       profile.name,
       profile.avatar_url,
       profile.trust_level,
+      provider,
       now,
       existing.id,
     );
-    return { ...existing, ...profile, avatar_url: profile.avatar_url, last_login_at: now } as unknown as UserRow;
+    return { ...existing, ...profile, avatar_url: profile.avatar_url, auth_provider: provider, last_login_at: now } as unknown as UserRow;
   }
   run(
-    `INSERT INTO users (linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    `INSERT INTO users (linuxdo_id, username, username_lower, name, avatar_url, trust_level, auth_provider, disabled, rss_token, invited_by_id, created_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
     profile.id,
     profile.username,
+    profile.username.toLowerCase(),
     profile.name,
     profile.avatar_url,
     profile.trust_level,
+    provider,
     randomToken(24),
     invitedById,
     now,
@@ -310,16 +367,70 @@ function frontendRedirect(c: Context, hash: string) {
   return c.redirect("/#" + hash.replace(/^#/, ""));
 }
 
+export type OfflineTierFilterPref = "all" | "high" | "urgent";
+export type UserPreferences = {
+  offlineTierFilter: OfflineTierFilterPref;
+};
+
+const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  offlineTierFilter: "high",
+};
+
+function normalizeOfflineTierFilter(raw: unknown): OfflineTierFilterPref {
+  return raw === "all" || raw === "urgent" ? raw : "high";
+}
+
+function userPrefsKey(userId: number | null): string {
+  return userId !== null ? `user_prefs:u:${userId}` : "user_prefs:global";
+}
+
+export function getUserPreferences(userId: number | null): UserPreferences {
+  try {
+    const row = get<{ value: string }>("SELECT value FROM settings WHERE key = ?", userPrefsKey(userId));
+    if (!row?.value) return { ...DEFAULT_USER_PREFERENCES };
+    const parsed = JSON.parse(row.value) as Partial<UserPreferences>;
+    return {
+      offlineTierFilter: normalizeOfflineTierFilter(parsed.offlineTierFilter),
+    };
+  } catch {
+    return { ...DEFAULT_USER_PREFERENCES };
+  }
+}
+
+export function saveUserPreferences(userId: number | null, patch: { offlineTierFilter?: unknown }): UserPreferences {
+  const current = getUserPreferences(userId);
+  const next: UserPreferences = {
+    offlineTierFilter:
+      patch.offlineTierFilter !== undefined
+        ? normalizeOfflineTierFilter(patch.offlineTierFilter)
+        : current.offlineTierFilter,
+  };
+  run(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    userPrefsKey(userId),
+    JSON.stringify(next),
+    new Date().toISOString(),
+  );
+  return next;
+}
+
 export function registerAuthRoutes(app: Hono): void {
-  /** 前端启动时拉一次：站点形态、登录开关、公告、当前身份 */
+  /** 前端启动时拉一次：站点形态、登录开关、公告、当前身份与个人界面偏好 */
   app.get("/api/site/bootstrap", (c) => {
     const id = resolveIdentity(c);
+    const preferences = id.user
+      ? getUserPreferences(id.user.id)
+      : id.isAdmin
+        ? getUserPreferences(null)
+        : null;
     return c.json({
       siteMode: id.siteMode,
       loginEnabled: id.access.loginEnabled,
       registrationMode: id.access.registrationMode,
       suspendUserSessionsOnClose: id.access.suspendUserSessionsOnClose,
       minTrustLevel: id.access.minTrustLevel,
+      localAuthEnabled: true,
       oauthConfigured: linuxdoConfigured,
       githubConfigured,
       devMockEnabled,
@@ -327,6 +438,7 @@ export function registerAuthRoutes(app: Hono): void {
       adminLocked: id.adminLocked,
       isAdmin: id.isAdmin,
       user: id.user,
+      preferences,
       onboarding: getOnboarding(),
       features: { rss: true, userPush: true, personalRegex: false },
     });
@@ -337,16 +449,132 @@ export function registerAuthRoutes(app: Hono): void {
     return c.json({ user: id.user, isAdmin: id.isAdmin, siteMode: id.siteMode });
   });
 
+  /** 本地账号注册：遵守站点「访问控制」里的开放登录、注册模式（开放/邀请码/关闭）与名额上限 */
+  app.post("/api/auth/register", async (c) => {
+    const access = getAccessControl();
+    if (!access.loginEnabled) return c.json({ error: "站点当前已关闭登录" }, 403);
+    if (access.registrationMode === "closed") return c.json({ error: "站点当前已停止新用户注册" }, 403);
+
+    const body = (await c.req.json().catch(() => null)) as {
+      username?: unknown;
+      password?: unknown;
+      name?: unknown;
+      invite?: unknown;
+    } | null;
+    if (!body) return c.json({ error: "请求体无效" }, 400);
+
+    const uCheck = validateUsername(body.username);
+    if (!uCheck.ok) return c.json({ error: uCheck.error }, 400);
+    const pCheck = validatePassword(body.password);
+    if (!pCheck.ok) return c.json({ error: pCheck.error }, 400);
+
+    const displayName =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim().slice(0, 32)
+        : uCheck.value;
+    const invite = typeof body.invite === "string" ? body.invite.trim().toUpperCase() : "";
+    if (access.registrationMode === "invite" && !invite) {
+      return c.json({ error: "站点开启了邀请码注册，请填写邀请码", needInvite: true }, 400);
+    }
+
+    // 预检（避免无意义的 scrypt 计算）
+    if (findLocalUserByUsername(uCheck.value)) {
+      return c.json({ error: "该用户名已被注册" }, 409);
+    }
+    const preBlocked = admissionBlocked();
+    if (preBlocked) return c.json({ error: preBlocked }, 403);
+
+    // 密码哈希在 SQLite 事务之外执行，避免持写锁
+    const passwordHash = hashPassword(pCheck.value);
+    const now = new Date().toISOString();
+
+    type InsertResult =
+      | { ok: true; user: UserRow }
+      | { ok: false; status: 403 | 409; error: string };
+
+    const inserted = txImmediate<InsertResult>(() => {
+      if (findLocalUserByUsername(uCheck.value)) {
+        return { ok: false, status: 409, error: "该用户名已被注册" };
+      }
+      const quotaErr = admissionBlocked();
+      if (quotaErr) return { ok: false, status: 403, error: quotaErr };
+
+      const minRow = get<{ m: number | null }>("SELECT MIN(linuxdo_id) AS m FROM users");
+      const localLinuxdoId = Math.min(-1_000_000_000_000, (minRow?.m ?? 0) - 1);
+      const res = run(
+        `INSERT INTO users
+           (linuxdo_id, username, username_lower, name, avatar_url, trust_level, auth_provider, password_hash, disabled, rss_token, invited_by_id, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, NULL, 0, 'local', ?, 0, ?, NULL, ?, ?)`,
+        localLinuxdoId,
+        uCheck.value,
+        uCheck.value.toLowerCase(),
+        displayName,
+        passwordHash,
+        randomToken(24),
+        now,
+        now,
+      );
+      const userId = Number(res.lastInsertRowid);
+      const created = findUserById(userId);
+      if (!created) throw new Error("创建用户失败");
+      return { ok: true, user: created };
+    });
+
+    if (!inserted.ok) {
+      return c.json({ error: inserted.error }, inserted.status);
+    }
+
+    if (access.registrationMode === "invite") {
+      const redeemed = redeemInviteCode(invite, inserted.user.id);
+      if (!redeemed.ok) {
+        run("DELETE FROM users WHERE id = ?", inserted.user.id);
+        return c.json({ error: redeemed.error, needInvite: true }, 400);
+      }
+    }
+
+    createSession(c, inserted.user.id);
+    return c.json({ ok: true, user: toAuthUser(inserted.user) }, 201);
+  });
+
+  /** 本地账号登录（恒定时间密码校验，不泄露用户名是否存在） */
+  app.post("/api/auth/login", async (c) => {
+    const access = getAccessControl();
+    if (!access.loginEnabled) return c.json({ error: "站点当前已关闭登录" }, 403);
+
+    const body = (await c.req.json().catch(() => null)) as {
+      username?: unknown;
+      password?: unknown;
+    } | null;
+    const username = typeof body?.username === "string" ? body.username.trim() : "";
+    const password = typeof body?.password === "string" ? body.password : "";
+    if (!username || !password) {
+      return c.json({ error: "请输入用户名和密码" }, 400);
+    }
+
+    const row = findLocalUserByUsername(username);
+    const matched = verifyPassword(password, row?.password_hash ?? dummyPasswordHash());
+    if (!row || !matched) {
+      return c.json({ error: "用户名或密码错误" }, 401);
+    }
+    if (row.disabled === 1) {
+      return c.json({ error: "该账号已被站点停用" }, 403);
+    }
+
+    run("UPDATE users SET last_login_at = ? WHERE id = ?", new Date().toISOString(), row.id);
+    createSession(c, row.id);
+    return c.json({ ok: true, user: toAuthUser(row) });
+  });
+
 /**
  * 登录准入的统一收尾：两个 OAuth 渠道（LINUX DO / GitHub）建号、邀请码、名额、封禁都在这里，
  * 差别只在「怎么拿到 profile」，避免两套逻辑各写一遍然后慢慢跑偏。
  */
-function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Response {
+function finishLogin(c: Context, profile: LinuxdoProfile, invite: string, provider: AuthProvider = "linuxdo"): Response {
   const access = getAccessControl();
   const existing = findUserByLinuxdoId(profile.id);
   if (existing) {
     if (existing.disabled === 1) return frontendRedirect(c, "login-banned");
-    upsertUser(profile, existing.invited_by_id ?? null);
+    upsertUser(profile, existing.invited_by_id ?? null, provider);
     createSession(c, existing.id);
     return frontendRedirect(c, "home");
   }
@@ -356,14 +584,14 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
   if (admissionBlocked()) return frontendRedirect(c, "quota-full");
 
   if (access.registrationMode === "open") {
-    const row = upsertUser(profile, null);
+    const row = upsertUser(profile, null, provider);
     createSession(c, row.id);
     return frontendRedirect(c, "home");
   }
 
   // invite 模式：带码就直接建号核销，没带码先签一张 10 分钟的「待补码」凭证
   if (invite) {
-    const row = upsertUser(profile, null);
+    const row = upsertUser(profile, null, provider);
     const redeemed = redeemInviteCode(invite, row.id);
     if (!redeemed.ok) {
       run("DELETE FROM users WHERE id = ?", row.id);
@@ -373,7 +601,7 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     return frontendRedirect(c, "home");
   }
 
-  setCookie(c, PENDING_COOKIE, signToken({ profile }, 600), {
+  setCookie(c, PENDING_COOKIE, signToken({ profile, provider }, 600), {
     httpOnly: true,
     sameSite: "Lax",
     path: "/",
@@ -496,7 +724,7 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
         active: true,
         silenced: false,
       };
-      return finishLogin(c, profile, statePayload.invite);
+      return finishLogin(c, profile, statePayload.invite, "github");
     } catch (err) {
       console.error("[auth] GitHub 回调失败:", err instanceof Error ? err.message : err);
       return frontendRedirect(c, "login-failed");
@@ -505,8 +733,8 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
   /** 待补码用户提交邀请码：核销成功才真正建号，避免「先建号再失败」留下空用户 */
   app.post("/api/auth/redeem-invite", async (c) => {
     const raw = getCookie(c, PENDING_COOKIE) ?? "";
-    const pending = raw ? verifySignedToken<{ profile: LinuxdoProfile }>(raw) : null;
-    if (!pending?.profile) return c.json({ error: "注册凭证已过期，请重新登录 LINUX DO", expired: true }, 400);
+    const pending = raw ? verifySignedToken<{ profile: LinuxdoProfile; provider?: AuthProvider }>(raw) : null;
+    if (!pending?.profile) return c.json({ error: "注册凭证已过期，请重新登录", expired: true }, 400);
     const body = (await c.req.json().catch(() => null)) as { code?: string } | null;
     const code = (body?.code ?? "").trim();
     if (!code) return c.json({ error: "请输入邀请码" }, 400);
@@ -525,7 +753,7 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
       return c.json({ ok: true, user: toAuthUser(existing) });
     }
 
-    const row = upsertUser(pending.profile, null);
+    const row = upsertUser(pending.profile, null, pending.provider ?? (pending.profile.id < 0 ? "github" : "linuxdo"));
     const redeemed = redeemInviteCode(code, row.id);
     if (!redeemed.ok) {
       run("DELETE FROM users WHERE id = ?", row.id);
@@ -539,6 +767,30 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
   app.post("/api/auth/logout", (c) => {
     destroySession(c);
     return c.json({ ok: true });
+  });
+
+  /**
+   * 管理员登录 / 切换为管理员身份：
+   * 校验管理 Host 与 ADMIN_TOKEN（若已配置），成功后原子销毁当前浏览器的普通用户会话 Cookie，
+   * 确保页面上永远不会同时处于「右上角显示普通用户 + 拥有管理权限」的分裂状态。
+   */
+  app.post("/api/auth/admin-login", async (c) => {
+    if (!adminHostAllowed(c)) return c.json({ error: "请从专用管理入口访问" }, 403);
+    if (adminLocked) return c.json({ error: "站点未配置 ADMIN_TOKEN，管理区已锁定" }, 403);
+    const token = config.adminToken;
+    if (token) {
+      const auth = c.req.header("authorization") ?? "";
+      let given = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!given) {
+        const body = (await c.req.json().catch(() => null)) as { token?: unknown } | null;
+        if (typeof body?.token === "string") given = body.token.trim();
+      }
+      if (!given || !timingSafeEqualStr(given, token)) {
+        return c.json({ error: "管理密码错误" }, 401);
+      }
+    }
+    destroySession(c);
+    return c.json({ ok: true, isAdmin: true });
   });
 
   /** 本地模拟登录：只在非生产 + 显式开启时可用，用来验证多账号隔离与双 Bot 推送 */
@@ -604,6 +856,72 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     const token = randomToken(24);
     run("UPDATE users SET rss_token = ? WHERE id = ?", token, id.user.id);
     return c.json({ ok: true, rssToken: token });
+  });
+
+  /** 本地账号修改密码（修改后自动注销其他设备会话，仅保留当前会话） */
+  app.post("/api/me/password", async (c) => {
+    const id = identityOf(c);
+    if (!id.user) return c.json({ error: "需要登录" }, 401);
+    if (id.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+
+    const row = findUserById(id.user.id);
+    if (!row || row.auth_provider !== "local") {
+      return c.json({ error: "第三方授权账号无需在此修改密码" }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => null)) as {
+      currentPassword?: unknown;
+      newPassword?: unknown;
+    } | null;
+    const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
+    if (!verifyPassword(currentPassword, row.password_hash)) {
+      return c.json({ error: "当前密码不正确" }, 400);
+    }
+
+    const nextCheck = validatePassword(body?.newPassword);
+    if (!nextCheck.ok) return c.json({ error: nextCheck.error }, 400);
+
+    const nextHash = hashPassword(nextCheck.value);
+    const currentSid = getCookie(c, SESSION_COOKIE) ?? undefined;
+    updateUserPassword(row.id, nextHash, currentSid);
+    return c.json({ ok: true });
+  });
+
+  /** 修改个人昵称 */
+  app.patch("/api/me/profile", async (c) => {
+    const id = identityOf(c);
+    if (!id.user) return c.json({ error: "需要登录" }, 401);
+    if (id.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+    const body = (await c.req.json().catch(() => null)) as { name?: unknown } | null;
+    const name = typeof body?.name === "string" ? body.name.trim().slice(0, 32) : "";
+    if (!name) return c.json({ error: "昵称不能为空" }, 400);
+    run("UPDATE users SET name = ? WHERE id = ?", name, id.user.id);
+    return c.json({ ok: true, name });
+  });
+
+  /** 个人界面偏好持久化（如实物福利的「全部羊毛 / 精选羊毛 / 紧急神车」勾选状态） */
+  app.get("/api/me/preferences", (c) => {
+    const id = identityOf(c);
+    if (!id.user) return c.json({ error: "需要登录" }, 401);
+    return c.json({ preferences: getUserPreferences(id.user.id) });
+  });
+
+  app.patch("/api/me/preferences", async (c) => {
+    const id = identityOf(c);
+    if (!id.user) return c.json({ error: "需要登录" }, 401);
+    if (id.personalSuspended) return c.json({ error: "站点已暂停个人功能" }, 403);
+    const body = (await c.req.json().catch(() => null)) as { offlineTierFilter?: unknown } | null;
+    if (!body) return c.json({ error: "请求体无效" }, 400);
+    if (
+      body.offlineTierFilter !== undefined &&
+      body.offlineTierFilter !== "all" &&
+      body.offlineTierFilter !== "high" &&
+      body.offlineTierFilter !== "urgent"
+    ) {
+      return c.json({ error: "offlineTierFilter 必须是 all / high / urgent" }, 400);
+    }
+    const preferences = saveUserPreferences(id.user.id, body);
+    return c.json({ ok: true, preferences });
   });
 }
 

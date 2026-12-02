@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { config } from "./config.ts";
 import { get, run } from "./db.ts";
 
@@ -112,5 +112,63 @@ export function verifySignedToken<T = Record<string, unknown>>(token: string): T
     return body;
   } catch {
     return null;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 本地账号密码哈希（Node 内置 scrypt + 随机盐 + 恒定时间比对）
+ * 格式：scrypt$<N>$<r>$<p>$<saltB64Url>$<derivedB64Url>
+ * ------------------------------------------------------------------ */
+
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 64;
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16);
+  const derived = scryptSync(password, salt, SCRYPT_KEYLEN, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: 64 * 1024 * 1024,
+  });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("base64url")}$${derived.toString("base64url")}`;
+}
+
+let dummyHashCache: string | null = null;
+/** 用于「用户名不存在」时做一次等价耗时的空校验，防止时间侧信道枚举用户名 */
+export function dummyPasswordHash(): string {
+  if (!dummyHashCache) dummyHashCache = hashPassword("dummy-password-for-timing-equalization");
+  return dummyHashCache;
+}
+
+export function verifyPassword(password: string, stored: string | null | undefined): boolean {
+  if (!password || !stored) return false;
+  const parts = stored.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
+  const N = Number(parts[1]);
+  const r = Number(parts[2]);
+  const p = Number(parts[3]);
+  if (
+    !Number.isInteger(N) || N < 1024 || N > 65536 || (N & (N - 1)) !== 0 ||
+    !Number.isInteger(r) || r < 1 || r > 16 ||
+    !Number.isInteger(p) || p < 1 || p > 4
+  ) {
+    return false;
+  }
+  try {
+    const salt = Buffer.from(parts[4]!, "base64url");
+    const expected = Buffer.from(parts[5]!, "base64url");
+    if (salt.length < 8 || expected.length < 16 || expected.length > 128) return false;
+    const actual = scryptSync(password, salt, expected.length, {
+      N,
+      r,
+      p,
+      maxmem: 64 * 1024 * 1024,
+    });
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch {
+    return false;
   }
 }

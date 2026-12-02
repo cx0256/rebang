@@ -8,9 +8,11 @@ import {
   KeyRound,
   ListOrdered,
   Loader2,
+  Lock,
   Moon,
   Send,
   Sparkles,
+  User,
   Wand2,
 } from "lucide-react";
 import { t } from "../lib/i18n.ts";
@@ -68,7 +70,7 @@ function Toast2({ msg }: { msg: string | null }) {
   );
 }
 
-export function UserPushPanel({ boot }: { boot: Bootstrap }) {
+export function UserPushPanel({ boot, onProfileUpdated }: { boot: Bootstrap; onProfileUpdated?: () => void }) {
   const [payload, setPayload] = useState<MePushPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -78,6 +80,12 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
   const [chatInput, setChatInput] = useState("");
   const [webhookInput, setWebhookInput] = useState("");
   const [secretInput, setSecretInput] = useState("");
+  const [nicknameInput, setNicknameInput] = useState(boot.user?.name ?? boot.user?.username ?? "");
+  const [pwdOpen, setPwdOpen] = useState(false);
+  const [currentPwd, setCurrentPwd] = useState("");
+  const [newPwd, setNewPwd] = useState("");
+  const [confirmPwd, setConfirmPwd] = useState("");
+  const [pwdError, setPwdError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
@@ -177,8 +185,154 @@ export function UserPushPanel({ boot }: { boot: Bootstrap }) {
   return (
     <fieldset disabled={busy !== null || saving} className="min-w-0 space-y-4">
       <Toast2 msg={toast} />
-      <PageHeading eyebrow={t("个人空间")} title={t("个人推送")} description={t("把感兴趣的资源送到自己的渠道。先完成接入，再调整频率；所有设置只影响你自己。")}
+      <PageHeading eyebrow={t("个人空间")} title={t("账号与通知")} description={t("管理你的个人资料、登录密码与推送渠道；所有收藏、屏蔽、热榜与推送规则仅作用于当前账号。")}
         actions={!boot.isAdmin && <a href="#push" className="inline-flex min-h-9 items-center gap-1 rounded-md border border-ink-200 px-3 text-[12px] font-medium text-ink-700 hover:bg-surface-hover">{t("完整推送规则")} <ChevronRight size={13} /></a>} />
+
+      {boot.user && (
+        <section className="panel space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[14px] font-semibold text-ink-950">
+              <User size={15} className="text-accent" />
+              <span>{boot.user.name ?? boot.user.username}</span>
+              <span className="font-mono text-[12px] font-normal text-ink-500">@{boot.user.username}</span>
+              <span className="rounded-full bg-canvas-subtle px-2 py-0.5 text-[11px] font-medium text-ink-600">
+                {boot.user.authProvider === "local"
+                  ? t("站内账号")
+                  : boot.user.authProvider === "github" || boot.user.linuxdoId < 0
+                    ? "GitHub"
+                    : `LINUX DO · TL${boot.user.trustLevel}`}
+              </span>
+            </div>
+            {boot.user.authProvider === "local" && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPwdOpen((v) => !v);
+                  setPwdError(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-surface-hover"
+              >
+                <Lock size={12} /> {pwdOpen ? t("收起改密") : t("修改密码")}
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="min-w-[200px] flex-1">
+              <span className="text-[12px] text-ink-600">{t("显示昵称")}</span>
+              <input
+                value={nicknameInput}
+                onChange={(e) => setNicknameInput(e.target.value)}
+                maxLength={32}
+                placeholder={boot.user.username}
+                className="mt-1 w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
+              />
+            </label>
+            <button
+              type="button"
+              disabled={busy !== null || !nicknameInput.trim() || nicknameInput.trim() === (boot.user.name ?? boot.user.username)}
+              onClick={async () => {
+                setBusy("profile");
+                try {
+                  const res = await fetch("/api/me/profile", {
+                    method: "PATCH",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ name: nicknameInput.trim() }),
+                  });
+                  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+                  if (!res.ok) {
+                    notify(data.error ?? t("更新昵称失败"));
+                    return;
+                  }
+                  notify(t("昵称已更新"));
+                  onProfileUpdated?.();
+                } finally {
+                  setBusy(null);
+                }
+              }}
+              className="rounded-lg border border-ink-200 bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-800 hover:bg-surface-hover disabled:opacity-45"
+            >
+              {t("保存昵称")}
+            </button>
+          </div>
+
+          {boot.user.authProvider === "local" && pwdOpen && (
+            <div className="space-y-2.5 rounded-lg border border-ink-200 bg-surface-hover p-3">
+              <div className="text-[12px] font-medium text-ink-800">{t("修改登录密码（修改后会自动注销其他设备登录态）")}</div>
+              {pwdError && <div className="text-[12px] text-alert">{pwdError}</div>}
+              <div className="grid gap-2 sm:grid-cols-3">
+                <input
+                  type="password"
+                  value={currentPwd}
+                  onChange={(e) => setCurrentPwd(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder={t("当前密码")}
+                  className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
+                />
+                <input
+                  type="password"
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder={t("新密码（至少 6 位）")}
+                  className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
+                />
+                <input
+                  type="password"
+                  value={confirmPwd}
+                  onChange={(e) => setConfirmPwd(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder={t("确认新密码")}
+                  className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[12px] text-ink-950 outline-none focus:border-accent"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={async () => {
+                  setPwdError(null);
+                  if (!currentPwd || !newPwd) {
+                    setPwdError(t("请填写当前密码和新密码"));
+                    return;
+                  }
+                  if (newPwd.length < 6) {
+                    setPwdError(t("新密码长度至少 6 位"));
+                    return;
+                  }
+                  if (newPwd !== confirmPwd) {
+                    setPwdError(t("两次输入的新密码不一致"));
+                    return;
+                  }
+                  setBusy("password");
+                  try {
+                    const res = await fetch("/api/me/password", {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ currentPassword: currentPwd, newPassword: newPwd }),
+                    });
+                    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+                    if (!res.ok) {
+                      setPwdError(data.error ?? t("修改密码失败"));
+                      return;
+                    }
+                    setCurrentPwd("");
+                    setNewPwd("");
+                    setConfirmPwd("");
+                    setPwdOpen(false);
+                    notify(t("密码已更新，其他设备登录态已清空"));
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-solid px-3 py-1.5 text-[12px] font-medium text-on-solid hover:bg-solid-hover disabled:opacity-50"
+              >
+                {busy === "password" ? <Loader2 size={12} className="animate-spin" /> : <Lock size={12} />}
+                {t("确认修改密码")}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="panel overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ink-100 px-4 py-3">

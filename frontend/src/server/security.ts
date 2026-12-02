@@ -103,9 +103,9 @@ export function registerSecurity(app: Hono): void {
     if (config.rateLimitEnabled && path !== "/health") {
       const ip = clientAddress(c);
       const expensive = ["/api/export", "/api/hot", "/api/stats"].includes(path) || Boolean(query.search) || path.endsWith("/related") || path.endsWith("/preview") || path.endsWith("/block-rules");
-      const auth = path.startsWith("/api/auth/") && path !== "/api/auth/me";
-      const bucket = writing ? "write" : auth ? "auth" : expensive ? "expensive" : "read";
-      const max = writing ? 60 : auth ? 30 : expensive ? 30 : 240;
+      const auth = path.startsWith("/api/auth/") && path !== "/api/auth/me" && path !== "/api/auth/check";
+      const bucket = auth ? "auth" : writing ? "write" : expensive ? "expensive" : "read";
+      const max = auth ? 20 : writing ? 60 : expensive ? 30 : 240;
       const wait = limiter.take(`${ip}:${bucket}`, max, 60_000);
       if (wait) {
         c.header("Retry-After", String(wait));

@@ -727,6 +727,19 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_crowd_tier_type ON crowd_tier_consensus(target_type, vote_count DESC);
   `,
+
+  // 本地用户名 + 密码账号体系（向后兼容已有 LINUX DO / GitHub 用户表，无需重建表）
+  `
+  ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'linuxdo';
+  ALTER TABLE users ADD COLUMN password_hash TEXT;
+  ALTER TABLE users ADD COLUMN username_lower TEXT;
+  UPDATE users
+     SET auth_provider = CASE WHEN linuxdo_id < 0 THEN 'github' ELSE 'linuxdo' END,
+         username_lower = LOWER(username)
+   WHERE username_lower IS NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username
+    ON users(username_lower) WHERE auth_provider = 'local';
+  `,
 ];
 
 export function dbPath(): string {

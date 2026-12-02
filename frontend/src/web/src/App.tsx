@@ -50,7 +50,7 @@ import { FeedViewSwitch } from "./components/FeedViewSwitch.tsx";
 import { FeedToolbar } from "./components/FeedToolbar.tsx";
 import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
-import { ADMIN_AUTH_EVENT } from "./lib/auth.ts";
+import { ADMIN_AUTH_EVENT, clearToken, getToken } from "./lib/auth.ts";
 import { t } from "./lib/i18n.ts";
 import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, readFeedState, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readTab, readWorkspaceScope, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
@@ -66,8 +66,12 @@ import {
   type GuestState,
 } from "./lib/session.ts";
 import { AuthModal } from "./components/AuthModal.tsx";
+import { AccountMenu } from "./components/AccountMenu.tsx";
+import { AiModelPicker } from "./components/AiModelPicker.tsx";
+import { Dialog } from "./components/Dialog.tsx";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { RssModal } from "./components/RssModal.tsx";
+import { GlobalSearchModal } from "./components/GlobalSearchModal.tsx";
 import { KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, channelExcluded, formatInterval, groupOfSource } from "./lib/sources.ts";
 import { DEAL_CHANNELS, DEAL_PLATFORMS, type DealChannel, type DealPlatform } from "../../shared/deal-facets.ts";
 
@@ -272,6 +276,27 @@ const SECONDARY_VIEWS: Preset[] = [
   { key: "review", label: t("待复核"), icon: Flag },
 ];
 
+const OFFLINE_TIER_PREF_KEY = "radar_offline_tier_pref_v1";
+
+function readOfflineTierPref(scope: string): "kept" | "high" | "urgent" {
+  try {
+    const v = localStorage.getItem(`${OFFLINE_TIER_PREF_KEY}:${scope}`);
+    if (v === "all") return "kept";
+    if (v === "urgent") return "urgent";
+    return "high";
+  } catch {
+    return "high";
+  }
+}
+
+function writeOfflineTierPref(scope: string, mode: "kept" | "high" | "urgent"): void {
+  try {
+    localStorage.setItem(`${OFFLINE_TIER_PREF_KEY}:${scope}`, mode === "kept" ? "all" : mode);
+  } catch {
+    /* ignore */
+  }
+}
+
 const PRESETS: Preset[] = [...PRIMARY_CHANNELS, ...SECONDARY_VIEWS];
 
 
@@ -325,34 +350,75 @@ export function App() {
       });
     return () => { alive = false; };
   }, [relatedOpen, relatedMap]);
-  // 服务端是否启用管理密码（决定是否拦截管理区）
+  // 服务端鉴权状态（始终与 /api/auth/check 及 /api/site/bootstrap 保持同步，严禁普通账号登录态残留管理权限）
   const [authChecked, setAuthChecked] = useState(false);
   const [protectedMode, setProtectedMode] = useState(false);
   const [adminEntryAllowed, setAdminEntryAllowed] = useState(true);
   const [adminAuthed, setAdminAuthed] = useState(false);
-  useEffect(() => {
-    fetch("/api/auth/check")
-      .then((r) => r.json())
-      .then((j: { protected?: boolean; isAdmin?: boolean; adminHostAllowed?: boolean }) => {
-        const prot = Boolean(j.protected);
-        setProtectedMode(prot);
+  const reloadAdminCheck = useCallback(async () => {
+    try {
+      const r = await fetch("/api/auth/check");
+      if (!r.ok) return;
+      const j = (await r.json()) as {
+        protected?: boolean;
+        isAdmin?: boolean;
+        adminHostAllowed?: boolean;
+        hasUserSession?: boolean;
+      };
+      setProtectedMode(Boolean(j.protected));
+      setAdminEntryAllowed(j.adminHostAllowed !== false);
+      if (j.hasUserSession) {
+        if (getToken()) clearToken();
+        setAdminAuthed(false);
+      } else {
         setAdminAuthed(Boolean(j.isAdmin));
-        setAdminEntryAllowed(j.adminHostAllowed !== false);
-      })
-      .catch(() => undefined)
-      .finally(() => setAuthChecked(true));
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setAuthChecked(true);
+    }
   }, []);
-  const adminReady = authChecked && adminAuthed;
+  useEffect(() => {
+    void reloadAdminCheck();
+  }, [reloadAdminCheck]);
 
   const boot = useBootstrap();
   const bootData = boot.data;
-  useEffect(() => { boot.reload(); }, [adminAuthed, boot.reload]);
+  const me = bootData?.user ?? null;
+
+  // bootstrap 每次刷新时强制对齐管理权限与本地 Token（覆盖 OAuth 回跳、跨标签页登录等场景）
+  useEffect(() => {
+    if (!bootData) return;
+    setProtectedMode(Boolean(bootData.adminConfigured || bootData.adminLocked));
+    if (bootData.user) {
+      if (getToken()) clearToken();
+      setAdminAuthed(false);
+    } else {
+      setAdminAuthed(Boolean(bootData.isAdmin));
+    }
+    setAuthChecked(true);
+  }, [bootData]);
+
+  // 切回标签页时轻量重新同步会话身份，避免在另一标签页切换账号后本页残留旧权限
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        boot.reload();
+        void reloadAdminCheck();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [boot.reload, reloadAdminCheck]);
+
   useEffect(() => {
     const expire = () => setAdminAuthed(false);
     window.addEventListener(ADMIN_AUTH_EVENT, expire);
     return () => window.removeEventListener(ADMIN_AUTH_EVENT, expire);
   }, []);
-  const me = bootData?.user ?? null;
+  // 普通用户登录态下绝对不允许 adminReady 为 true
+  const adminReady = authChecked && adminAuthed && !me;
   useEffect(() => {
     const nav = mobileNavRef.current;
     if (!nav || window.matchMedia("(min-width: 1024px)").matches) return;
@@ -365,6 +431,8 @@ export function App() {
   const isPublicSite = bootData?.siteMode === "public";
   const [authOpen, setAuthOpen] = useState(false);
   const [authHash, setAuthHash] = useState<string | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [firstVisitNotice, setFirstVisitNotice] = useState(false);
   const [rssOpen, setRssOpen] = useState(false);
@@ -436,14 +504,28 @@ export function App() {
   }, [bootData?.onboarding]);
 
   const logout = useCallback(async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
       const response = await fetch("/api/auth/logout", { method: "POST" });
       if (!response.ok) { setToast(t("退出失败，请重试")); return; }
+      clearToken();
+      clearApiSwrCache();
+      setLogoutConfirmOpen(false);
+      setWorkspaceScope("personal");
+      const p = new URLSearchParams(location.search);
+      if (p.has("workspace")) {
+        p.delete("workspace");
+        const nextUrl = tabUrl(location.pathname, p.toString() ? "?" + p.toString() : "", "feed");
+        history.replaceState(history.state, "", nextUrl);
+      }
       setTab("feed");
       setDetail(null);
       boot.reload();
+      void reloadAdminCheck();
     } catch { setToast(t("网络异常，退出未完成，请重试")); }
-  }, [boot]);
+    finally { setLoggingOut(false); }
+  }, [boot, loggingOut, reloadAdminCheck]);
 
   const [search, setSearch] = useState(initialFeed.search);
   const [debounced, setDebounced] = useState(initialFeed.search.trim());
@@ -459,7 +541,8 @@ export function App() {
   const [obtain, setObtain] = useState(initialFeed.obtain);
   const [kindFilter, setKindFilter] = useState(initialFeed.kindFilter);
   const [preset, setPreset] = useState(initialFeed.preset);
-  const [offlineAiMode, setOfflineAiMode] = useState<"kept" | "urgent" | "high" | "daily" | "all" | "rejected">("kept");
+  const [offlineAiMode, setOfflineAiMode] = useState<"kept" | "high" | "urgent" | "all" | "rejected">(() => readOfflineTierPref("guest"));
+  const hydratedOfflinePrefKeyRef = useRef<string>("");
   const [rejectSource, setRejectSource] = useState<"all" | "human" | "ai">("all");
   const [offlinePlatforms, setOfflinePlatforms] = useState<DealPlatform[]>([]);
   const [offlineChannels, setOfflineChannels] = useState<DealChannel[]>([]);
@@ -513,15 +596,26 @@ export function App() {
   const [draftPriceCap, setDraftPriceCap] = useState(initialFeed.priceCap);
   const [draftObtain, setDraftObtain] = useState(initialFeed.obtain);
   const [draftMinScore, setDraftMinScore] = useState(initialFeed.minScore);
-  const searchRef = useRef<HTMLInputElement | null>(null);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [rebangSearch, setRebangSearch] = useState("");
+
+  const clearSearch = useCallback(() => {
+    setSearch("");
+    setDebounced("");
+  }, []);
 
   useEffect(() => {
     const onShortcut = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean((e.target as HTMLElement | null)?.isContentEditable);
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setGlobalSearchOpen((open) => !open);
+        return;
+      }
       if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !inEditable) {
         e.preventDefault();
-        searchRef.current?.focus();
+        setGlobalSearchOpen(true);
         return;
       }
       // 隐藏管理入口快捷键（Ctrl+Shift+A / Cmd+Shift+A），避免向普通用户暴露「管理区」入口
@@ -686,14 +780,30 @@ export function App() {
     else if (key === "kind") setKindFilter("auto");
     else if (key === "unread") setUnreadOnly(false);
   }, []);
-  // 非管理员无权访问「已拦截 / 含待审」视图，鉴权完成后自动回退至普通严选视图
+  // 非管理员无权访问「已拦截 / 待复核 / 含待审 / 纯管理页 / 全站工作区」，鉴权状态变化时立即收敛回安全视图
   useEffect(() => {
     if (!authChecked) return;
     if (!adminReady) {
-      if (preset === "rejected") setPreset("verified");
-      if (offlineAiMode === "rejected" || offlineAiMode === "all") setOfflineAiMode("kept");
+      if (preset === "rejected" || preset === "review") setPreset("verified");
+      if (offlineAiMode === "rejected" || offlineAiMode === "all") setOfflineAiMode("high");
+      if (me && workspaceScope === "site") {
+        setWorkspaceScope("personal");
+        const p = new URLSearchParams(location.search);
+        if (p.has("workspace")) {
+          p.delete("workspace");
+          const qs = p.toString() ? "?" + p.toString() : "";
+          history.replaceState(history.state, "", tabUrl(location.pathname, qs, tab));
+        }
+      }
+      if (me && (tab === "ai" || tab === "ops" || tab === "site" || tab === "affiliate")) {
+        const p = new URLSearchParams(location.search);
+        p.delete("workspace");
+        const qs = p.toString() ? "?" + p.toString() : "";
+        history.replaceState(history.state, "", tabUrl(location.pathname, qs, "feed"));
+        setTab("feed");
+      }
     }
-  }, [authChecked, adminReady, preset, offlineAiMode]);
+  }, [authChecked, adminReady, preset, offlineAiMode, me, workspaceScope, tab]);
 
   const identityScope = `${me?.id ?? "guest"}:${adminReady}`;
   const isRejectedView = preset === "rejected" || (preset === "offline" && offlineAiMode === "rejected");
@@ -701,8 +811,50 @@ export function App() {
     isRejectedView && !adminReady ? null : statsQuery ? `/api/stats?${statsQuery}` : "/api/stats",
     identityScope,
   );
+  const offlinePrefScope = me ? `u_${me.id}` : adminReady ? "admin" : "guest";
+  // 按账号身份加载持久化的「全部羊毛 / 精选羊毛 / 紧急神车」勾选状态（登录用户走云端偏好，访客走本机）
+  useEffect(() => {
+    if (!bootData || !authChecked) return;
+    const prefVal = bootData.preferences?.offlineTierFilter ?? null;
+    const hydrateKey = `${offlinePrefScope}:${prefVal ?? "local"}`;
+    if (hydratedOfflinePrefKeyRef.current === hydrateKey) return;
+    hydratedOfflinePrefKeyRef.current = hydrateKey;
+    const nextMode: "kept" | "high" | "urgent" = prefVal
+      ? (prefVal === "all" ? "kept" : prefVal === "urgent" ? "urgent" : "high")
+      : readOfflineTierPref(offlinePrefScope);
+    writeOfflineTierPref(offlinePrefScope, nextMode);
+    setOfflineAiMode((prev) => (adminReady && (prev === "all" || prev === "rejected") ? prev : nextMode));
+  }, [bootData, authChecked, offlinePrefScope, adminReady]);
+
+  const selectOfflineTier = useCallback(
+    (next: "kept" | "high" | "urgent") => {
+      setOfflineAiMode(next);
+      writeOfflineTierPref(offlinePrefScope, next);
+      const prefValue = next === "kept" ? "all" : next;
+      hydratedOfflinePrefKeyRef.current = `${offlinePrefScope}:${me || adminReady ? prefValue : "local"}`;
+      if (me) {
+        void fetch("/api/me/preferences", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offlineTierFilter: prefValue }),
+        }).catch(() => undefined);
+      } else if (adminReady) {
+        void fetch("/api/preferences", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offlineTierFilter: prefValue }),
+        }).catch(() => undefined);
+      }
+    },
+    [offlinePrefScope, me, adminReady],
+  );
+
+  const effectiveOfflineMode =
+    !adminReady && (offlineAiMode === "rejected" || offlineAiMode === "all")
+      ? "high"
+      : offlineAiMode;
   const offlineStatsParams = new URLSearchParams({
-    mode: !adminReady && (offlineAiMode === "rejected" || offlineAiMode === "all") ? "kept" : offlineAiMode,
+    mode: effectiveOfflineMode,
   });
   if (offlinePlatforms.length) offlineStatsParams.set("dealPlatform", offlinePlatforms.join(","));
   if (offlineChannels.length) offlineStatsParams.set("dealChannel", offlineChannels.join(","));
@@ -712,6 +864,7 @@ export function App() {
     total: number;
     kept: number;
     urgentCount?: number;
+    urgentRecentCount?: number;
     highCount?: number;
     dailyCount?: number;
     lowPriceCount?: number;
@@ -736,17 +889,15 @@ export function App() {
       : "";
   const offlineAiSuffix =
     preset === "offline"
-      ? (offlineAiMode === "urgent"
+      ? (effectiveOfflineMode === "urgent"
           ? "&aiOnly=1&tier=urgent"
-          : offlineAiMode === "high"
+          : effectiveOfflineMode === "high"
             ? "&aiOnly=1&tier=urgent,high"
-            : offlineAiMode === "daily"
-              ? "&aiOnly=1&tier=daily"
-              : offlineAiMode === "rejected"
-                ? `&rejectedOnly=1&status=all&hideRejected=0${rejectSource !== "all" ? `&rejectSource=${rejectSource}` : ""}`
-                : offlineAiMode === "kept" || (!adminReady && offlineAiMode === "all")
-                  ? "&aiOnly=1"
-                  : "") + offlineFacetSuffix
+            : effectiveOfflineMode === "rejected"
+              ? `&rejectedOnly=1&status=all&hideRejected=0${rejectSource !== "all" ? `&rejectSource=${rejectSource}` : ""}`
+              : effectiveOfflineMode === "kept"
+                ? "&aiOnly=1"
+                : "") + offlineFacetSuffix
       : preset === "rejected" && rejectSource !== "all"
         ? `&rejectSource=${rejectSource}`
         : "";
@@ -777,7 +928,7 @@ export function App() {
         const res = await fetch(offlineStatsUrl, { cache: "no-cache" });
         if (!res.ok || !alive) return;
         const j = (await res.json()) as NonNullable<typeof offlineAi.data>;
-        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.highCount ?? 0}:${j.rejected ?? 0}:${j.pending ?? 0}:${j.activeProfileId ?? ""}:${j.lastFailover?.at ?? ""}`;
+        const sig = `${j.latestId ?? 0}:${j.total ?? 0}:${j.kept ?? 0}:${j.urgentCount ?? 0}:${j.urgentRecentCount ?? 0}:${j.highCount ?? 0}:${j.rejected ?? 0}:${j.pending ?? 0}:${j.activeProfileId ?? ""}:${j.lastFailover?.at ?? ""}`;
         if (!offlineSigRef.current) {
           offlineSigRef.current = sig;
         } else if (sig !== offlineSigRef.current) {
@@ -808,7 +959,7 @@ export function App() {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [tab, preset, offlineLive, Boolean(detail), offlineStatsUrl]);
+  }, [tab, preset, offlineLive, Boolean(detail), offlineStatsUrl, identityScope, items.reload, offlineAi.update]);
 
   const switchOfflineAiModel = useCallback(
     async (profileId: string) => {
@@ -1282,50 +1433,39 @@ export function App() {
     </a>
   );
 
+  const handleFeedSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      setDebounced(e.currentTarget.value.trim());
+      return;
+    }
+    if (e.key === "Escape") {
+      if (search) {
+        clearSearch();
+      } else {
+        e.currentTarget.blur();
+      }
+    }
+  };
+
   // 界面语言与主题：桌面侧栏第二行与移动端品牌行各放一个
   const langNode = <LangSwitch className={ICON_BTN} />;
   const themeNode = <ThemeSwitch className={ICON_BTN} />;
 
-  // 账号态：移动端放进导航行右侧，桌面端留在侧栏第二行
-  const accountNode = me ? (
-    <div className="flex min-w-0 items-center gap-1">
-      <button type="button" onClick={() => handleTab("me")} aria-label={t("打开个人中心")} title={t("个人中心与推送渠道")} className="flex min-w-0 items-center gap-1 rounded hover:bg-ink-100">
-      {me.avatarUrl ? (
-        <img src={me.avatarUrl} alt="" className="h-6 w-6 shrink-0 rounded-full border border-ink-200" />
-      ) : (
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-100 text-[11px] font-semibold text-ink-600">
-          {(me.name ?? me.username).slice(0, 1).toUpperCase()}
-        </span>
-      )}
-      <span
-        className="hidden min-w-0 truncate text-[12px] font-medium text-ink-800 sm:inline"
-        title={`${me.name ?? me.username} · ${me.linuxdoId < 0 ? "GitHub" : t("LINUX DO 信任等级 {level}", { level: me.trustLevel })}`}
-      >
-        {me.name ?? me.username}
-      </span>
-      </button>
-      <button
-        type="button"
-        onClick={() => void logout()}
-        className="shrink-0 rounded p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-900"
-        title={t("退出登录")}
-      >
-        <LogOut size={12} />
-      </button>
-    </div>
-  ) : bootData?.loginEnabled ? (
-    <button
-      type="button"
-      onClick={() => {
-        setAuthHash(null);
-        setAuthOpen(true);
-      }}
-      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-solid px-2 py-1 text-[12px] font-medium whitespace-nowrap text-on-solid hover:bg-solid-hover"
-      title={t("用 LINUX DO 登录")}
-    >
-      <User size={12} /> {t("登录")}
-    </button>
-  ) : null;
+  // 账号入口（点击头像/用户名展开下拉菜单，用户信息与退出登录均收纳其中）
+  const openLoginModal = () => {
+    setAuthHash(null);
+    setAuthOpen(true);
+  };
+  const renderAccountMenu = (align: "left" | "right" = "right") => (
+    <AccountMenu
+      user={me}
+      loginEnabled={Boolean(bootData?.loginEnabled)}
+      onOpenLogin={openLoginModal}
+      onOpenProfile={() => handleTab("me")}
+      onRequestLogout={() => setLogoutConfirmOpen(true)}
+      align={align}
+    />
+  );
 
   // 快捷视图 + 数据源树：桌面在侧栏常驻，移动端折进「筛选」面板里
   const sourcePanelNode = (
@@ -1372,33 +1512,44 @@ export function App() {
               <PanelLeftClose size={14} />
             </button>
           </div>
-          <div className="mobile-toolbar flex items-center gap-1 lg:hidden">
-            <button type="button" onClick={() => setWelcomeOpen(true)} className={ICON_BTN} title={t("站点说明与使用提示")}>
-              <BookOpen size={14} />
-            </button>
-            {themeNode}
-            {langNode}
-            <details className="feed-more">
-              <summary aria-label={t("更多工具")} title={t("更多工具")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
-              <div className="feed-more-menu">
-                <button type="button" onClick={() => setRssOpen(true)}><Globe2 size={14} /> {t("RSS 订阅")}</button>
-                <a href={REPO_URL} target="_blank" rel="noreferrer"><Github size={14} /> GitHub</a>
-                {tab === "feed" && <a href={exportUrl}><Download size={14} /> {t("导出 Markdown")}</a>}
-              </div>
-            </details>
-            <button type="button" onClick={refreshAll} className={ICON_BTN} title={t("刷新数据")}>
-              <RefreshCw size={14} className={items.loading ? "animate-spin" : ""} />
-            </button>
+          <div className="flex items-center gap-1.5 lg:hidden">
+            <div className="mobile-toolbar flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                className={ICON_BTN}
+                title={t("全站搜索 (/)")}
+                aria-label={t("全站搜索")}
+              >
+                <Search size={14} />
+              </button>
+              <button type="button" onClick={() => setWelcomeOpen(true)} className={ICON_BTN} title={t("站点说明与使用提示")}>
+                <BookOpen size={14} />
+              </button>
+              {themeNode}
+              {langNode}
+              <details className="feed-more">
+                <summary aria-label={t("更多工具")} title={t("更多工具")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
+                <div className="feed-more-menu">
+                  <button type="button" onClick={() => setRssOpen(true)}><Globe2 size={14} /> {t("RSS 订阅")}</button>
+                  <a href={REPO_URL} target="_blank" rel="noreferrer"><Github size={14} /> GitHub</a>
+                  {tab === "feed" && <a href={exportUrl}><Download size={14} /> {t("导出 Markdown")}</a>}
+                </div>
+              </details>
+              <button type="button" onClick={refreshAll} className={ICON_BTN} title={t("刷新数据")}>
+                <RefreshCw size={14} className={items.loading ? "animate-spin" : ""} />
+              </button>
+            </div>
+            {renderAccountMenu("right")}
           </div>
         </div>
 
-        {/* 桌面侧栏第二行：说明/RSS + 账号；移动端这两个入口已分别并入品牌行与导航行 */}
+        {/* 桌面侧栏第二行：说明/RSS/GitHub/主题/语言；用户入口统一固定在页面右上角 */}
         <div className="mt-2 hidden items-center gap-1 px-1 lg:mt-0 lg:flex">
           {helpRssNode}
           {githubNode}
           {themeNode}
           {langNode}
-          <div className="ml-auto min-w-0">{accountNode}</div>
         </div>
 
         {isPublicSite && (guest.hidden.length > 0 || guest.starred.length > 0 || guest.read.length > 0 || guest.blocked.length > 0) && (
@@ -1427,53 +1578,23 @@ export function App() {
             )}
           </div>
         )}
-        {/* 搜索框（/ 快捷键聚焦） */}
-        <div className="relative mt-2.5 lg:mt-0">
-          <Search size={14} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400" />
-          <input
-            ref={searchRef}
-            maxLength={300}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                if (tab === "rebang") return;
-                handleTab("feed", tab === "feed" ? { search: e.currentTarget.value.trim() } : { ...DEFAULT_FEED_STATE, search: e.currentTarget.value.trim() });
-                return;
-              }
-              if (e.key === "Escape") {
-                if (search) {
-                  setSearch("");
-                  setDebounced("");
-                } else {
-                  e.currentTarget.blur();
-                }
-              }
-            }}
-            placeholder={t("搜索资源、兑换码…")}
-            className="h-8 w-full rounded-md border border-ink-200 bg-surface pr-8 pl-8 text-[12px] text-ink-950 transition-colors outline-none placeholder:text-ink-400 focus:border-accent"
-          />
-          {search ? (
-            <button
-              type="button"
-              onClick={() => {
-                setSearch("");
-                setDebounced("");
-              }}
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
-              title={t("清空搜索")}
-            >
-              <X size={12} />
-            </button>
-          ) : (
-            <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-ink-200 bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-400 lg:inline">
-              /
-            </kbd>
-          )}
-        </div>
+        {/* 全站搜索触发器（仅桌面左侧栏显示，移动端收进顶栏图标按钮避免与筛选栏双框重叠；/ 或 Ctrl+K 唤起） */}
+        <button
+          type="button"
+          onClick={() => setGlobalSearchOpen(true)}
+          title={t("全站搜索资源、福利、新闻、热榜（按 / 或 Ctrl+K 打开）")}
+          aria-label={t("全站搜索")}
+          className="hidden h-8 w-full items-center gap-2 rounded-md border border-ink-200 bg-surface px-2.5 text-left text-[12px] text-ink-400 transition-colors hover:border-ink-300 hover:bg-surface-hover hover:text-ink-700 lg:flex"
+        >
+          <Search size={14} className="shrink-0 text-ink-400" />
+          <span className="min-w-0 flex-1 truncate">{t("全站搜索…")}</span>
+          <kbd className="shrink-0 rounded border border-ink-200 bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-400">
+            /
+          </kbd>
+        </button>
 
-        {/* 导航：手机横向可滚 + 右侧账号，桌面纵列无边框 */}
-        <div className="-mx-3.5 mt-2.5 flex items-center gap-1.5 px-3.5 pb-0.5 lg:mx-0 lg:mt-0 lg:block lg:px-0 lg:pb-0">
+        {/* 导航：小屏横向可滚，桌面纵列无边框 */}
+        <div className="-mx-3.5 mt-2.5 flex items-center px-3.5 pb-0.5 lg:mx-0 lg:mt-0 lg:block lg:px-0 lg:pb-0">
           <nav ref={mobileNavRef} aria-label={t("页面导航")} className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto lg:block lg:flex-none lg:space-y-0.5 lg:overflow-visible">
           {tabs.slice(0, 4).map((t) => (
             <button
@@ -1562,8 +1683,6 @@ export function App() {
             </Fragment>;
           })}
           </nav>
-          {/* 移动端账号入口：贴着导航右侧，不单独占一行 */}
-          <div className="shrink-0 lg:hidden">{accountNode}</div>
         </div>
         {tab !== "feed" && <nav className="mt-3 hidden border-t border-ink-200 pt-3 lg:block" aria-label={t("个人快捷入口")}>
           <div className="rail-section-label px-2.5 pb-1">{t("我的")}</div>
@@ -1679,35 +1798,19 @@ export function App() {
 
           <div className="flex shrink-0 items-center gap-2.5 text-[12px] text-ink-500">
             {sidebarHidden && (
-              <div className="relative w-52">
-                <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400" />
-                <input
-                  maxLength={300}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      if (tab === "rebang") return;
-                      handleTab("feed", tab === "feed" ? { search: e.currentTarget.value.trim() } : { ...DEFAULT_FEED_STATE, search: e.currentTarget.value.trim() });
-                    }
-                  }}
-                  placeholder={t("搜索资源、热榜…")}
-                  className="h-7 w-full rounded-md border border-ink-200 bg-canvas pr-6 pl-7 text-[12px] text-ink-950 outline-none placeholder:text-ink-400 focus:border-accent focus:bg-surface"
-                />
-                {search && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearch("");
-                      setDebounced("");
-                    }}
-                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-ink-400 hover:text-ink-700"
-                    title={t("清空搜索")}
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                title={t("全站搜索（按 / 或 Ctrl+K 打开）")}
+                aria-label={t("全站搜索")}
+                className="inline-flex h-7 w-44 items-center gap-2 rounded-md border border-ink-200 bg-canvas px-2.5 text-left text-[12px] text-ink-400 transition-colors hover:border-ink-300 hover:bg-surface hover:text-ink-700"
+              >
+                <Search size={13} className="shrink-0 text-ink-400" />
+                <span className="min-w-0 flex-1 truncate">{t("全站搜索…")}</span>
+                <kbd className="shrink-0 rounded border border-ink-200 bg-surface px-1 py-0 font-mono text-[10px] text-ink-400">
+                  /
+                </kbd>
+              </button>
             )}
             {tab === "feed" && <><span className="font-mono tabular-nums">
               24h <strong className="font-semibold text-ink-900">+{stats.data?.totals.last24h ?? "—"}</strong>
@@ -1729,6 +1832,7 @@ export function App() {
             >
               <RefreshCw size={13} className={items.loading ? "animate-spin" : ""} />
             </button>
+            {renderAccountMenu("right")}
           </div>
         </header>
 
@@ -1768,7 +1872,28 @@ export function App() {
             }
           >
           {(tab === "admin" || (ADMIN_TABS.has(tab) && !((tab === "rules" || tab === "push") ? canConfigure : adminReady))) && (
-            <AdminGate protectedMode={protectedMode} entryAllowed={adminEntryAllowed} onAuthChange={setAdminAuthed}>
+            <AdminGate
+              protectedMode={protectedMode}
+              entryAllowed={adminEntryAllowed}
+              currentUser={me}
+              onAuthChange={(authed) => {
+                setAdminAuthed(authed);
+                clearApiSwrCache();
+                if (!authed) {
+                  setWorkspaceScope("personal");
+                  if (tab !== "feed" && tab !== "admin" && ADMIN_TABS.has(tab)) setTab("feed");
+                }
+              }}
+              onSwitchToAdmin={() => {
+                clearApiSwrCache();
+                setDetail(null);
+                boot.reload();
+                void reloadAdminCheck();
+                items.reload();
+                stats.reload();
+                sources.reload();
+              }}
+            >
               <div className="admin-entries grid gap-x-8 sm:grid-cols-2">
                 {ADMIN_ENTRIES.map((entry) => (
                   <button
@@ -1921,22 +2046,14 @@ export function App() {
                           {t("AI 智能筛选")}
                         </span>
                         {offlineAi.data?.profiles && offlineAi.data.profiles.length > 0 ? (
-                          <select
-                            aria-label={t("切换 AI 模型")}
+                          <AiModelPicker
+                            profiles={offlineAi.data.profiles}
+                            activeId={offlineAi.data.activeProfileId ?? ""}
                             disabled={offlineSwitchingModel || offlineReviewing}
-                            value={offlineAi.data.activeProfileId ?? ""}
-                            onChange={(e) => void switchOfflineAiModel(e.target.value)}
-                            className="h-7 max-w-[220px] rounded-md border border-brand-border/70 bg-surface py-0 pl-2.5 text-[11.5px] leading-[26px] font-medium text-ink-800 outline-none focus:border-accent disabled:opacity-50"
+                            onSelect={(id) => void switchOfflineAiModel(id)}
+                            ariaLabel={t("切换 AI 模型")}
                             title={t("快速切换 AI 模型（含中国电信星辰大模型与 DeepSeek）")}
-                          >
-                            {offlineAi.data.profiles.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name}
-                                {p.autoFallbackOnError ? " ⇄" : ""}
-                                {p.health ? ` [异常:${p.health.label}]` : ""} {p.hasKey ? "✓" : "(需配 Key)"}
-                              </option>
-                            ))}
-                          </select>
+                          />
                         ) : (
                           offlineAi.data?.model && (
                             <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[10.5px] text-ink-500">
@@ -1983,60 +2100,110 @@ export function App() {
                     </div>
                   )}
 
-                  {/* 价值档位标签 + 实时监控（普通用户仅见档位与监控；管理员额外见含待审/已拦截） */}
+                  {/* 价值档位胶囊（默认「精选羊毛」→「紧急神车」→「全部羊毛」，按用户持久化记住）+ 实时监控 */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1">
-                      {(
-                        [
-                          { key: "kept" as const, label: `全部严选${offlineAi.data ? ` (${offlineAi.data.kept})` : ""}`, title: "全部精选实物福利", danger: false },
-                          { key: "urgent" as const, label: `🚨 紧急神车${offlineAi.data ? ` (${offlineAi.data.urgentCount ?? 0})` : ""}`, title: "仅看紧急神车 / BUG 价（同时也已纳入「高价值」列表）", danger: false },
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(() => {
+                        const urgentRecent = offlineAi.data?.urgentRecentCount ?? 0;
+                        const urgentBadge = urgentRecent > 0 ? (urgentRecent > 99 ? "99+" : String(urgentRecent)) : null;
+                        const tierTabs = [
                           {
                             key: "high" as const,
-                            label: `🔥 高价值${offlineAi.data ? ` (${offlineAi.data.highCount ?? 0})` : ""}`,
-                            title: offlineAi.data
-                              ? `含 🚨 紧急神车 (${offlineAi.data.urgentCount ?? 0}) + 高价值大毛`
-                              : "包含紧急神车与高价值大毛",
-                            danger: false,
+                            label: t("🔥 精选羊毛"),
+                            badge: null as string | null,
+                            title: t("默认视图：包含高价值大毛与紧急神车（按当前账号持久化记住）"),
                           },
-                          { key: "daily" as const, label: `💙 日常羊毛${offlineAi.data ? ` (${offlineAi.data.dailyCount ?? 0})` : ""}`, title: "常规满减、日常凑单和小额优惠", danger: false },
-                          ...(adminReady
-                            ? [
-                                {
-                                  key: "all" as const,
-                                  label: `含待审${offlineAi.data ? ` (${offlineAi.data.kept + offlineAi.data.pending})` : ""}`,
-                                  title: "仅管理员可见：包含尚未完成 AI 审核的新入库条目",
-                                  danger: false,
-                                },
-                                {
-                                  key: "rejected" as const,
-                                  label: `🚫 已拦截${offlineAi.data ? ` (${offlineAi.data.rejected})` : ""}`,
-                                  title: "仅管理员可见：查看被 AI 自动拦截及管理员手动「误放拦截」的实物福利",
-                                  danger: true,
-                                },
-                              ]
-                            : []),
-                        ]
-                      ).map((opt) => (
-                        <button
-                          key={opt.key}
-                          type="button"
-                          aria-pressed={offlineAiMode === opt.key}
-                          title={opt.title}
-                          onClick={() => setOfflineAiMode(opt.key)}
-                          className={
-                            "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
-                            (offlineAiMode === opt.key
-                              ? opt.danger
-                                ? "border-alert bg-alert-solid text-on-solid"
-                                : "border-brand-border bg-accent-solid text-on-solid"
-                              : opt.danger
-                                ? "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle"
-                                : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
-                          }
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
+                          {
+                            key: "urgent" as const,
+                            label: t("🚨 紧急神车"),
+                            badge: urgentBadge,
+                            title:
+                              urgentRecent > 0
+                                ? t("仅看紧急神车 / BUG 价（按当前账号持久化记住）· 近 24h 新增 {n} 条", { n: urgentRecent })
+                                : t("仅看紧急神车 / BUG 价（按当前账号持久化记住）"),
+                          },
+                          {
+                            key: "kept" as const,
+                            label: t("全部羊毛"),
+                            badge: null as string | null,
+                            title: t("查看全部已通过审核的羊毛（含紧急神车 + 精选羊毛 + 日常羊毛）"),
+                          },
+                        ];
+                        return tierTabs.map((opt) => {
+                          const active = offlineAiMode === opt.key;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              aria-pressed={active}
+                              title={opt.title}
+                              onClick={() => selectOfflineTier(opt.key)}
+                              className={
+                                "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
+                                (active
+                                  ? "border-brand-border bg-accent-solid text-on-solid"
+                                  : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
+                              }
+                            >
+                              <span>{opt.label}</span>
+                              {opt.badge && (
+                                <span
+                                  className={
+                                    "rounded-full px-1.5 py-0 font-mono text-[10px] leading-[15px] font-semibold tabular-nums " +
+                                    (active ? "bg-surface/20 text-on-solid" : "bg-alert-subtle text-alert")
+                                  }
+                                  title={t("近 24 小时新增")}
+                                >
+                                  {opt.badge}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        });
+                      })()}
+
+                      {/* 管理员运维视图：保留待办计数，与普通用户主视角视觉分隔 */}
+                      {adminReady && (
+                        <>
+                          <span className="mx-0.5 h-3.5 w-px bg-ink-200" aria-hidden="true" />
+                          {(
+                            [
+                              {
+                                key: "all" as const,
+                                label: `含待审${offlineAi.data ? ` (${offlineAi.data.pending})` : ""}`,
+                                title: "仅管理员可见：包含尚未完成 AI 审核的新入库条目",
+                                danger: false,
+                              },
+                              {
+                                key: "rejected" as const,
+                                label: `🚫 已拦截${offlineAi.data ? ` (${offlineAi.data.rejected})` : ""}`,
+                                title: "仅管理员可见：查看被 AI 自动拦截及管理员手动「误放拦截」的实物福利",
+                                danger: true,
+                              },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              aria-pressed={offlineAiMode === opt.key}
+                              title={opt.title}
+                              onClick={() => setOfflineAiMode(opt.key)}
+                              className={
+                                "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors " +
+                                (offlineAiMode === opt.key
+                                  ? opt.danger
+                                    ? "border-alert bg-alert-solid text-on-solid"
+                                    : "border-brand-border bg-accent-solid text-on-solid"
+                                  : opt.danger
+                                    ? "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle"
+                                    : "border-ink-200 bg-surface text-ink-600 hover:bg-surface-hover hover:text-ink-950")
+                              }
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -2862,8 +3029,8 @@ export function App() {
                         </button>
                       </div>
 
-                      {/* 右区：排序与关键字搜索（靠右收束对齐） */}
-                      <div className="ml-auto flex w-full items-center gap-1.5 sm:w-auto">
+                      {/* 右区：排序 + 当前频道内筛选搜索（与左侧全站搜索相互独立） */}
+                      <div className="ml-auto flex w-full shrink-0 items-center gap-1.5 sm:w-auto">
                         <div className="relative inline-flex shrink-0 items-center">
                           <ArrowUpDown size={12} className="pointer-events-none absolute left-2.5 text-ink-400" />
                           <select
@@ -2885,28 +3052,30 @@ export function App() {
                           </select>
                         </div>
 
-                        <div className="relative flex min-w-0 flex-1 items-center sm:w-[220px] sm:flex-none lg:w-[250px]">
-                          <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-400" />
+                        <div className="relative min-w-0 flex-1 sm:w-44 sm:flex-none md:w-52">
+                          <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400" />
                           <input
                             type="text"
+                            maxLength={300}
                             value={search}
                             onChange={(e) => setSearch(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape" && search) setSearch("");
-                            }}
-                            aria-label={t("关键字搜索")}
-                            placeholder={t("搜关键字（空格多词，-词排除）")}
-                            className="h-8 w-full rounded-md border border-ink-200 bg-surface pr-7 pl-8 text-[12px] text-ink-900 placeholder:text-ink-400 outline-none transition-colors focus:border-accent"
+                            onKeyDown={handleFeedSearchKeyDown}
+                            aria-label={t("筛选当前频道")}
+                            title={t("仅筛选当前频道（空格多词，-词排除；回车立即搜索，Esc 清空）")}
+                            placeholder={t("搜「{channel}」…", {
+                              channel: PRESETS.find((p) => p.key === preset)?.label ?? (preset === "rejected" ? t("已拦截") : t("当前频道")),
+                            })}
+                            className="h-8 w-full rounded-md border border-ink-200 bg-canvas pr-6 pl-7 text-[12px] text-ink-950 transition-colors outline-none placeholder:text-ink-400 focus:border-accent focus:bg-surface"
                           />
                           {search && (
                             <button
                               type="button"
-                              onClick={() => setSearch("")}
-                              title={t("清空关键字")}
-                              aria-label={t("清空关键字")}
-                              className="absolute right-1.5 inline-flex !min-h-0 h-5 w-5 items-center justify-center rounded text-ink-400 hover:bg-ink-100 hover:text-ink-800"
+                              onClick={clearSearch}
+                              className="feed-search-clear absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+                              title={t("清空当前频道搜索")}
+                              aria-label={t("清空当前频道搜索")}
                             >
-                              <X size={12} />
+                              <X size={11} />
                             </button>
                           )}
                         </div>
@@ -3067,7 +3236,16 @@ export function App() {
           )}
 
           {tab === "rebang" && (
-            <RebangPanel search={search} onNotify={notify} canManage={adminReady} />
+            <RebangPanel
+              key={me ? `u-${me.id}` : adminReady ? "admin" : "guest"}
+              search={rebangSearch}
+              onSearchChange={setRebangSearch}
+              onNotify={notify}
+              canManage={adminReady || Boolean(me)}
+              canManageCustomSources={adminReady}
+              storageScope={me ? `u_${me.id}` : adminReady ? "admin" : "guest"}
+              onRequestLogin={!me && bootData?.loginEnabled ? () => { setAuthHash(null); setAuthOpen(true); } : undefined}
+            />
           )}
 
           {tab === "hot" && (
@@ -3290,7 +3468,7 @@ export function App() {
             {bootData.loginEnabled && <button type="button" className="rounded-md bg-solid px-4 py-2 text-[13px] text-on-solid" onClick={() => { setAuthHash(null); setAuthOpen(true); }}>{t("登录")}</button>}
             <button type="button" className="scope-link ml-3" onClick={() => handleTab("feed")}>{t("回到资源流")}</button>
           </div>}
-          {me && tab === "me" && bootData && <UserPushPanel key={me.id} boot={bootData} />}
+          {me && tab === "me" && bootData && <UserPushPanel key={me.id} boot={bootData} onProfileUpdated={boot.reload} />}
           {adminReady && tab === "site" && <SiteAdminPanel onPublicConfigChange={boot.reload} />}
           {adminReady && tab === "ops" && (
             <OpsPanel
@@ -3577,16 +3755,102 @@ export function App() {
           onClose={() => setAuthOpen(false)}
           onDone={() => {
             setAuthOpen(false);
+            clearToken();
+            setAdminAuthed(false);
+            clearApiSwrCache();
+            setDetail(null);
+            setWorkspaceScope("personal");
+            const isAdminOnlyTab = tab === "admin" || tab === "ai" || tab === "ops" || tab === "site" || tab === "affiliate";
+            const nextTab: Tab = isAdminOnlyTab ? "feed" : tab;
+            const p = new URLSearchParams(location.search);
+            p.delete("workspace");
+            const qs = p.toString() ? "?" + p.toString() : "";
+            history.replaceState(history.state, "", tabUrl(location.pathname, qs, nextTab));
+            if (isAdminOnlyTab) setTab("feed");
+            if (preset === "rejected" || preset === "review") setPreset("verified");
             boot.reload();
+            void reloadAdminCheck();
             setTimeout(() => {
               items.reload();
               stats.reload();
-            }, 300);
+              sources.reload();
+            }, 250);
+          }}
+        />
+      )}
+
+      {globalSearchOpen && (
+        <GlobalSearchModal
+          storageScope={me ? `u_${me.id}` : adminReady ? "admin" : "guest"}
+          sourceName={sourceName}
+          onClose={() => setGlobalSearchOpen(false)}
+          onSelectItem={(item) => setDetail(item)}
+          onViewAllItems={(q) => handleTab("feed", { ...DEFAULT_FEED_STATE, preset: "all", search: q })}
+          onViewAllRebang={(q) => {
+            setRebangSearch(q);
+            handleTab("rebang");
+          }}
+          onJumpChannel={(ch) => {
+            if (ch.type === "rebang") {
+              handleTab("rebang");
+            } else {
+              handleTab("feed", { ...DEFAULT_FEED_STATE, preset: ch.key });
+            }
           }}
         />
       )}
 
       {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} onClose={() => setRssOpen(false)} />}
+
+      {logoutConfirmOpen && (
+        <Dialog
+          label={t("确认退出登录")}
+          onClose={() => { if (!loggingOut) setLogoutConfirmOpen(false); }}
+          className="max-w-[380px]"
+        >
+          <div className="sheet-enter panel w-full max-w-[380px] overflow-hidden">
+            <div className="flex items-start justify-between gap-3 border-b border-ink-100 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <LogOut size={15} className="text-alert" />
+                <h2 className="text-[15px] font-semibold text-ink-950">{t("确认退出登录")}</h2>
+              </div>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="rounded p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-900 disabled:opacity-50"
+                title={t("关闭")}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="px-5 py-4 text-[13px] leading-relaxed text-ink-600">
+              {t("退出当前账号「{name}」后将返回访客视图，已保存的个人收藏、屏蔽与热榜配置不会丢失，随时可重新登录。", {
+                name: me?.name ?? me?.username ?? "",
+              })}
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-ink-100 bg-surface-hover px-5 py-3">
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="rounded-lg border border-ink-200 bg-surface px-3.5 py-1.5 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-50"
+              >
+                {t("取消")}
+              </button>
+              <button
+                type="button"
+                disabled={loggingOut}
+                onClick={() => void logout()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-alert-solid px-3.5 py-1.5 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-60"
+              >
+                {loggingOut ? <Loader2 size={12} className="animate-spin" /> : <LogOut size={12} />}
+                {t("确认退出")}
+              </button>
+            </div>
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }

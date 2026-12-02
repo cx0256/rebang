@@ -276,6 +276,7 @@ export function RebangMineManager({
   initialSection = "platforms",
   initialTabId = "mine",
   ngaOnly = false,
+  canManageCustomSources = false,
   catalog,
   providers,
   config,
@@ -292,6 +293,7 @@ export function RebangMineManager({
   initialSection?: "platforms" | "custom";
   initialTabId?: string;
   ngaOnly?: boolean;
+  canManageCustomSources?: boolean;
   catalog: RebangCatalogPlatform[];
   providers: RebangProviderMeta[];
   config: RebangUserConfig;
@@ -304,7 +306,9 @@ export function RebangMineManager({
   onConfigChanged: (nextConfig: RebangUserConfig) => void;
   onNotify: (msg: string) => void;
 }) {
-  const [section, setSection] = useState<"platforms" | "custom">(initialSection);
+  const [section, setSection] = useState<"platforms" | "custom">(
+    canManageCustomSources ? initialSection : "platforms",
+  );
   const [activeTabId, setActiveTabId] = useState<string>(initialTabId);
   const [ngaView, setNgaView] = useState<boolean>(ngaOnly);
   const [creatingTab, setCreatingTab] = useState(false);
@@ -994,9 +998,13 @@ export function RebangMineManager({
             </div>
           ) : (
             <div>
-              <h2 className="text-[15px] font-semibold text-ink-950">管理热榜标签页、平台与数据源</h2>
+              <h2 className="text-[15px] font-semibold text-ink-950">
+                {canManageCustomSources ? "管理热榜标签页、平台与数据源" : "管理我的热榜标签页与平台"}
+              </h2>
               <p className="mt-0.5 text-[12px] text-ink-500">
-                新建/编辑自定义标签页，自由增删平台并拖拽排序，或接入自定义 JSON / RSS 接口
+                {canManageCustomSources
+                  ? "新建/编辑自定义标签页，自由增删平台并拖拽排序，或接入自定义 JSON / RSS 接口"
+                  : "新建/编辑你的个人标签页，自由增删平台、拖拽排序或订阅 NGA 细分版块"}
               </p>
             </div>
           )}
@@ -1010,8 +1018,8 @@ export function RebangMineManager({
           </button>
         </div>
 
-        {/* 二级切换（仅在全局管理模式下展示；进入 NGA 分区设置时不展示无关入口） */}
-        {!ngaView && (
+        {/* 二级切换（仅在管理员可管理自定义 API 源时展示） */}
+        {!ngaView && canManageCustomSources && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-100 bg-canvas/50 px-4 py-2 sm:px-5">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -1600,10 +1608,18 @@ export function RebangMineManager({
                 </div>
                 {activeTabPlatformIds.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-ink-200 bg-canvas/40 px-4 py-5 text-center text-[12px] text-ink-500">
-                    该标签页还没有添加任何平台，请在下方勾选喜欢的平台，或点击右上角「添加自定义源」。
+                    {canManageCustomSources
+                      ? "该标签页还没有添加任何平台，请在下方勾选喜欢的平台，或点击右上角「添加自定义源」。"
+                      : "该标签页还没有添加任何平台，请在下方勾选喜欢的平台。"}
                   </div>
                 ) : (
-                  <div className="max-h-[260px] space-y-1.5 overflow-y-auto pr-0.5">
+                  <div
+                    className={
+                      activeTabId === "all"
+                        ? "space-y-1.5 pb-2"
+                        : "max-h-[340px] space-y-1.5 overflow-y-auto pr-0.5"
+                    }
+                  >
                     {activeTabPlatformIds.map((id, idx) => {
                       const p = catalogMap.get(id);
                       if (!p) return null;

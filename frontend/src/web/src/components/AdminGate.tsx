@@ -1,21 +1,26 @@
 import { useEffect, useState } from "react";
-import { KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
-import { getToken, setToken, clearToken, verifyToken, ADMIN_AUTH_EVENT } from "../lib/auth.ts";
+import { KeyRound, Loader2, Lock, LogOut, ShieldCheck } from "lucide-react";
+import { getToken, clearToken, verifyToken, loginAdmin, ADMIN_AUTH_EVENT } from "../lib/auth.ts";
+import type { SessionUser } from "../lib/session.ts";
 import { t } from "../lib/i18n.ts";
 
 /**
  * 管理区登录门：拦在 #/admin/* 前面。
- * 服务端没设 ADMIN_TOKEN 时直接放行（protectedMode=false）。
+ * 普通账号登录态与管理员身份严格互斥，避免权限混用。
  */
 export function AdminGate({
   protectedMode,
   entryAllowed = true,
+  currentUser = null,
   onAuthChange,
+  onSwitchToAdmin,
   children,
 }: {
   protectedMode: boolean;
   entryAllowed?: boolean;
+  currentUser?: SessionUser | null;
   onAuthChange?: (authed: boolean) => void;
+  onSwitchToAdmin?: () => void;
   children: React.ReactNode;
 }) {
   const [authed, setAuthed] = useState(false);
@@ -23,23 +28,26 @@ export function AdminGate({
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
 
-  // 服务端没开保护时，登录门形同虚设
   useEffect(() => {
     let alive = true;
-    if (!entryAllowed) setAuthed(false);
-    else if (!protectedMode) setAuthed(true);
-    else if (getToken()) {
+    if (!entryAllowed || currentUser) {
+      setAuthed(false);
+    } else if (!protectedMode) {
+      setAuthed(true);
+    } else if (getToken()) {
       setChecking(true);
       void verifyToken(getToken()).then((ok) => {
         if (alive) { setAuthed(ok); onAuthChange?.(ok); }
       }).catch(() => { if (alive) setError(t("无法验证管理凭据，请重试")); })
         .finally(() => { if (alive) setChecking(false); });
+    } else {
+      setAuthed(false);
     }
     return () => { alive = false; };
-  }, [protectedMode, onAuthChange, entryAllowed]);
+  }, [protectedMode, currentUser, onAuthChange, entryAllowed]);
 
   useEffect(() => {
-    const expire = () => { setAuthed(false); setError(t("管理凭据已失效，请重新登录")); onAuthChange?.(false); };
+    const expire = () => { setAuthed(false); setError(""); onAuthChange?.(false); };
     window.addEventListener(ADMIN_AUTH_EVENT, expire);
     return () => window.removeEventListener(ADMIN_AUTH_EVENT, expire);
   }, [onAuthChange]);
@@ -47,7 +55,7 @@ export function AdminGate({
   if (!entryAllowed) {
     return <div role="alert" className="panel mx-auto max-w-sm p-6 text-[13px] leading-relaxed text-ink-600">{t("此域名不开放管理登录，请从站长配置的专用管理入口访问。普通登录与个人推送不受影响。")}</div>;
   }
-  if (!protectedMode || authed) {
+  if (!currentUser && (!protectedMode || authed)) {
     return (
       <div className="space-y-3">
         {protectedMode && (
@@ -61,15 +69,64 @@ export function AdminGate({
                 clearToken();
                 setAuthed(false);
                 onAuthChange?.(false);
+                onSwitchToAdmin?.();
                 setInput("");
               }}
               className="text-[12px] font-medium text-accent hover:underline"
             >
-              {t("退出登录")}
+              {t("退出管理模式")}
             </button>
           </div>
         )}
         {children}
+      </div>
+    );
+  }
+
+  // 本机无 ADMIN_TOKEN 模式下，当前登录为普通账号时严禁自动进入管理区
+  if (currentUser && !protectedMode) {
+    return (
+      <div className="w-full max-w-md">
+        <div className="panel space-y-4 p-6">
+          <div className="flex items-center gap-2">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand-subtle text-accent">
+              <Lock size={17} />
+            </div>
+            <div>
+              <h2 className="text-[14px] font-semibold text-ink-900">{t("当前为普通用户权限")}</h2>
+              <p className="text-[12px] text-ink-500">
+                {t("已登录普通账号 @{username}，不具备站点管理权限。", { username: currentUser.username })}
+              </p>
+            </div>
+          </div>
+          {error && <p className="text-[12px] text-alert">{error}</p>}
+          <button
+            type="button"
+            disabled={checking}
+            onClick={async () => {
+              setChecking(true);
+              setError("");
+              try {
+                const res = await loginAdmin("");
+                if (res.ok) {
+                  setAuthed(true);
+                  onAuthChange?.(true);
+                  onSwitchToAdmin?.();
+                } else {
+                  setError(res.error ?? t("切换管理模式失败"));
+                }
+              } catch {
+                setError(t("无法连接服务端"));
+              } finally {
+                setChecking(false);
+              }
+            }}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-solid px-3 py-2 text-[13px] font-medium text-on-solid hover:bg-solid-hover disabled:opacity-60"
+          >
+            {checking ? <Loader2 size={14} className="animate-spin" /> : <LogOut size={14} />}
+            {t("退出普通账号并切换至管理模式")}
+          </button>
+        </div>
       </div>
     );
   }
@@ -87,6 +144,14 @@ export function AdminGate({
           </div>
         </div>
 
+        {currentUser && (
+          <div className="rounded-md border border-ink-200 bg-surface-hover px-3 py-2 text-[12px] leading-relaxed text-ink-600">
+            {t("当前已登录普通账号 @{username}；验证管理密码后将自动退出普通账号并切换至管理员身份。", {
+              username: currentUser.username,
+            })}
+          </div>
+        )}
+
         <form
           className="space-y-2"
           onSubmit={async (e) => {
@@ -96,12 +161,13 @@ export function AdminGate({
             setChecking(true);
             setError("");
             try {
-              if (await verifyToken(v)) {
-                setToken(v);
+              const res = await loginAdmin(v);
+              if (res.ok) {
                 setAuthed(true);
                 onAuthChange?.(true);
+                onSwitchToAdmin?.();
               } else {
-                setError(t("密码不对"));
+                setError(res.error ?? t("密码不对"));
               }
             } catch {
               setError(t("无法连接服务端"));

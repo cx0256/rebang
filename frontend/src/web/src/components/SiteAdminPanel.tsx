@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   DownloadCloud,
+  KeyRound,
   Loader2,
   Megaphone,
   RefreshCw,
@@ -41,6 +42,7 @@ type AdminUser = {
   username: string;
   name: string | null;
   trust_level: number;
+  auth_provider?: "local" | "linuxdo" | "github";
   disabled: number;
   created_at: string;
   last_login_at: string;
@@ -216,7 +218,7 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
       <Section
         icon={ShieldCheck}
         title={t("访问控制")}
-        desc={t("登录与注册规则保存后立即生效；普通账号登录不会获得站点管理权限。")}
+        desc={t("勾选「开放登录入口」后即支持用户名密码注册登录（无需配置 OAuth），每位用户的收藏、屏蔽、热榜、调级与推送规则均独立存储；普通账号不会获得站点管理权限。")}
       >
         {!access ? (
           <div className="text-[12px] text-ink-500">{t("加载中…")}</div>
@@ -410,36 +412,64 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
       <Section icon={Users} title={t("已注册用户（{n}）", { n: users.length })} desc={t("封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。")}>
         <div className="max-h-[280px] divide-y divide-ink-100 overflow-auto rounded-lg border border-ink-200">
           {users.length === 0 && <div className="px-3 py-6 text-center text-[12px] text-ink-500">{t("还没有用户")}</div>}
-          {users.map((u) => (
-            <div key={u.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-[12px]">
-              <span className="font-medium text-ink-900">{u.name ?? u.username}</span>
-              <span className="text-ink-500">@{u.username}</span>
-              <span className="rounded bg-ink-100 px-1.5 py-0.5 text-ink-600">TL{u.trust_level}</span>
-              <span className="text-ink-500">
-                {t("收藏 {starred} · 关闭 {hidden}", { starred: u.starred, hidden: u.hidden })} {u.push_enabled === 1 ? t("· 个人推送") : ""}
-              </span>
-              <span className="text-ink-400">{t("最近 {date}", { date: u.last_login_at.slice(0, 10) })}</span>
-              {u.disabled === 1 && <span className="rounded bg-alert-subtle px-1.5 py-0.5 text-alert">{t("已封禁")}</span>}
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await fetch("/api/admin/users/" + u.id, {
-                    method: "PATCH",
-                    headers: jsonAuth(),
-                    body: JSON.stringify({ disabled: u.disabled !== 1 }),
-                  });
-                  if (res.ok) {
-                    setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, disabled: u.disabled === 1 ? 0 : 1 } : x)));
-                    notify(u.disabled === 1 ? t("已解封") : t("已封禁"));
-                  }
-                }}
-                className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-ink-600 hover:bg-ink-100"
-              >
-                {u.disabled === 1 ? <Check size={11} /> : <Ban size={11} />}
-                {u.disabled === 1 ? t("解封") : t("封禁")}
-              </button>
-            </div>
-          ))}
+          {users.map((u) => {
+            const provider = u.auth_provider ?? (u.linuxdo_id < 0 ? "github" : "linuxdo");
+            const providerLabel =
+              provider === "local" ? t("站内账号") : provider === "github" ? "GitHub" : `LINUX DO · TL${u.trust_level}`;
+            return (
+              <div key={u.id} className="flex flex-wrap items-center gap-2 px-3 py-2 text-[12px]">
+                <span className="font-medium text-ink-900">{u.name ?? u.username}</span>
+                <span className="text-ink-500">@{u.username}</span>
+                <span className="rounded bg-ink-100 px-1.5 py-0.5 text-[11px] text-ink-600">{providerLabel}</span>
+                <span className="text-ink-500">
+                  {t("收藏 {starred} · 关闭 {hidden}", { starred: u.starred, hidden: u.hidden })} {u.push_enabled === 1 ? t("· 个人推送") : ""}
+                </span>
+                <span className="text-ink-400">{t("最近 {date}", { date: u.last_login_at.slice(0, 10) })}</span>
+                {u.disabled === 1 && <span className="rounded bg-alert-subtle px-1.5 py-0.5 text-alert">{t("已封禁")}</span>}
+                <div className="ml-auto flex items-center gap-1.5">
+                  {provider === "local" && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const pwd = window.prompt(t("为用户 @{username} 设置新密码（至少 6 位，重置后将清空该用户全部登录态）：", { username: u.username }));
+                        if (!pwd) return;
+                        const res = await fetch(`/api/admin/users/${u.id}/reset-password`, {
+                          method: "POST",
+                          headers: jsonAuth(),
+                          body: JSON.stringify({ newPassword: pwd }),
+                        });
+                        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+                        if (!res.ok) return notify(data.error ?? t("重置密码失败"));
+                        notify(t("已重置 @{username} 的密码", { username: u.username }));
+                      }}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-ink-600 hover:bg-ink-100"
+                    >
+                      <KeyRound size={11} />
+                      {t("重置密码")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await fetch("/api/admin/users/" + u.id, {
+                        method: "PATCH",
+                        headers: jsonAuth(),
+                        body: JSON.stringify({ disabled: u.disabled !== 1 }),
+                      });
+                      if (res.ok) {
+                        setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, disabled: u.disabled === 1 ? 0 : 1 } : x)));
+                        notify(u.disabled === 1 ? t("已解封") : t("已封禁"));
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-ink-600 hover:bg-ink-100"
+                  >
+                    {u.disabled === 1 ? <Check size={11} /> : <Ban size={11} />}
+                    {u.disabled === 1 ? t("解封") : t("封禁")}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </Section>
 
