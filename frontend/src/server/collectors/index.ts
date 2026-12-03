@@ -39,6 +39,7 @@ import { ngaCollector } from "./nga.ts";
 import { biliCollector } from "./bili.ts";
 import { weiboCollector } from "./weibo.ts";
 import { xianbaoCollector } from "./xianbao.ts";
+import { zhetaokeCollector, DEFAULT_ZHETAOKE_GROUPS } from "./zhetaoke.ts";
 import type { Collector, RawItem, SourceSeed } from "./types.ts";
 import { getSourceHints, applyManualClassification } from "../source-settings.ts";
 import { categoryForSource } from "../../shared/source-classification.ts";
@@ -48,7 +49,7 @@ export { getSourceHints } from "../source-settings.ts";
 export const COLLECTORS: Collector[] = [
   mockCollector, linuxdoCollector, v2exCollector, githubCollector, rssCollector, telegramCollector,
   gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
-  ngaCollector, biliCollector, weiboCollector, xianbaoCollector,
+  ngaCollector, biliCollector, weiboCollector, xianbaoCollector, zhetaokeCollector,
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
 
@@ -157,6 +158,8 @@ export const SEEDS: SourceSeed[] = [
   { id: "nga-deals", name: "NGA · 优惠信息购物指南", kind: "nga", enabled: true, intervalSec: 600, config: { fid: 570, forumName: "优惠信息购物指南" } },
   // 线报酷（new.xianbao.fun）：官方免登录 JSON API，2 秒实时轮询 push.json + 60 秒全量补齐（含生活优惠）
   { id: "xianbao-fun", name: "线报酷 · 实物福利", kind: "xianbao", enabled: true, intervalSec: 60, config: { fixedCategory: "offline", categoryHint: "offline", limit: 40, includeShenghuo: true } },
+  // 折淘客 QQ/微信精选线报群（从 162 个群筛选去重后的 9 个高质核心群，复用返利设置的 zhetaokeAppKey）
+  { id: "zhetaoke-qun", name: "折淘客群 · QQ/微信线报", kind: "zhetaoke", enabled: true, intervalSec: 60, config: { fixedCategory: "offline", categoryHint: "offline", intervalMinutes: 120, pageSizePerGroup: 10, limit: 45, groups: DEFAULT_ZHETAOKE_GROUPS } },
   // 570 / 613 / 498 同属「杂谈 > 消费电子 IT新闻 (436)」下的子版；613 拼车拼单、498 二手交易
   { id: "nga-carpool", name: "NGA · 分享活动买家互助（拼车拼单）", kind: "nga", enabled: true, intervalSec: 900, config: { fid: 613, forumName: "分享活动买家互助", categoryHint: "goods" } },
   { id: "nga-trade", name: "NGA · 二手交易", kind: "nga", enabled: true, intervalSec: 1200, config: { fid: 498, forumName: "二手交易", categoryHint: "trade" } },

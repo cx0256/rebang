@@ -2,6 +2,7 @@ export type DealPlatform = "jd" | "taobao" | "pdd" | "waimai" | "other";
 
 export type DealChannel =
   | "haodan"
+  | "zhetaoke"
   | "weibo"
   | "coolapk"
   | "zhuanke"
@@ -19,6 +20,7 @@ export const DEAL_PLATFORMS: ReadonlyArray<{ key: DealPlatform; label: string }>
 
 export const DEAL_CHANNELS: ReadonlyArray<{ key: DealChannel; label: string }> = [
   { key: "haodan", label: "好单线报" },
+  { key: "zhetaoke", label: "QQ/微信群" },
   { key: "weibo", label: "微博" },
   { key: "coolapk", label: "酷安" },
   { key: "zhuanke", label: "赚客吧" },
@@ -40,6 +42,7 @@ export const DEAL_PLATFORM_LABEL: Record<DealPlatform, string> = {
 
 export const DEAL_CHANNEL_LABEL: Record<DealChannel, string> = {
   haodan: "好单线报",
+  zhetaoke: "QQ/微信群",
   weibo: "微博",
   coolapk: "酷安",
   zhuanke: "赚客吧",
@@ -108,9 +111,11 @@ export function classifyDealFacets(input: {
   const firstSeg = segs[0] ?? "";
   const lastSeg = segs.length >= 2 ? segs[segs.length - 1] ?? "" : "";
 
-  // 1. 识别渠道（优先依据线报酷 catename 第一段）
+  // 1. 识别渠道（优先依据折淘客源或线报酷 catename 第一段）
   let channel: DealChannel = "other";
-  if (/好单/.test(firstSeg)) {
+  if (input.sourceId === "zhetaoke-qun" || /折淘客|线报群|qq群|微信群/i.test(firstSeg)) {
+    channel = "zhetaoke";
+  } else if (/好单/.test(firstSeg)) {
     channel = "haodan";
   } else if (/微博/.test(firstSeg)) {
     channel = "weibo";

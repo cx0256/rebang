@@ -12,6 +12,7 @@ import { all, get, run, tx } from "../db.ts";
 import { CATEGORY_LABEL, isCategory, isContentKind, type ContentKind } from "../../shared/taxonomy.ts";
 import { DEAL_TIER_META, isDealTier, type DealTier } from "../../shared/deal-tier.ts";
 import { normalizeModelId } from "./ai-normalizer.ts";
+import { buildCrowdTrendDigest } from "../tier-engine.ts";
 
 export type FeedbackAction = "override_keep" | "override_reject" | "override_meta" | "confirm_ok";
 
@@ -300,8 +301,8 @@ export function shouldAdaptiveQueueReview(params: {
 }): boolean {
   if (params.hasManualOverride) return false;
   if (params.baseNeedsReview) return true;
-  // 线报酷等高频快消流：除非模型明确极低信心(<=1)且建议保留，否则不阻塞主列表
-  if (params.sourceId === "xianbao-fun") {
+  // 线报酷 / 折淘客群等高频快消流：除非模型明确极低信心(<=1)且建议保留，否则不阻塞主列表
+  if (params.sourceId === "xianbao-fun" || params.sourceId === "zhetaoke-qun") {
     return params.confidence <= 1 && params.keep;
   }
   try {
@@ -715,13 +716,19 @@ export async function distillLearnedDigestWithModel(caller: (prompt: string) => 
       return `${idx + 1}. [${f.source_id}/${f.category}] 「${f.title.slice(0, 60)}」 => ${action}${f.reason ? `（理由：${f.reason}）` : ""}`;
     });
 
+    const crowdDigest = buildCrowdTrendDigest(168);
+    const crowdSection = crowdDigest.summaryLines.length
+      ? `\n【近7天群体行为统计趋势（经时间衰减/地域隔离/可信度加权，仅作辅助参考；与管理员人工纠偏冲突时以人工纠偏为准，地域限定优惠不得跨区误杀）】\n${crowdDigest.summaryLines.map((l) => `- ${l}`).join("\n")}`
+      : "";
+
     const prompt = [
-      "你是审核规则提炼助手。请根据用户的历史人工纠偏记录，合并现有规则，提炼出最多 6 条最精炼、可执行、跨模型通用的个人审核偏好规则。",
+      "你是审核规则提炼助手。请根据用户的历史人工纠偏记录，合并现有规则并结合群体行为统计趋势，提炼出最多 6 条最精炼、可执行、跨模型通用的个人审核偏好规则。",
       "要求：",
       "1. 每条规则不超过 32 个汉字，总字数不超过 220 字，直奔主题（如「线报酷满减凑单无明显低价判 noise」「外卖无门槛红包一律保留并给 4★+」）；",
-      "2. 合并重复或相近的案例，剔除只针对某一条目的一次性特例；",
+      "2. 合并重复或相近的案例，剔除只针对某一条目的一次性特例；地域限定漏洞可标注适用地区但不要一刀切拒收；",
       "3. 只输出纯 JSON 字符串数组，例如 [\"规则1\", \"规则2\"]，不要输出任何额外解释。",
       prevDigest?.content ? `\n【上一版偏好规则】\n${prevDigest.content}` : "",
+      crowdSection,
       `\n【近期人工纠偏记录（共 ${feedbacks.length} 条）】\n${lines.join("\n")}`,
     ].join("\n");
 

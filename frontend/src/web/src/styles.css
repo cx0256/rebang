@@ -231,7 +231,7 @@ html[data-theme="dark"] {
 .feed-controls select { height: 32px; padding-top: 0; padding-bottom: 0; line-height: 30px; }
 .feed-controls .filter-popover-panel button { min-height: 28px; }
 .feed-controls .filter-chip button { min-height: 20px; }
-.resource-row .row-summary { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.resource-row .row-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-row .row-meta { font-size: 12px; }
 .resource-row[data-read="true"] .row-title { color: var(--color-ink-600); }
 .resource-row[data-read="true"] .row-summary { color: var(--color-ink-500); }

@@ -17,6 +17,15 @@ type CrowdOverview = {
   distinctUsers: number;
   adminItemOverrides: number;
   reachedConsensus: number;
+  behaviorInsights?: {
+    windowHours: number;
+    activeUsers: number;
+    totalEvents: number;
+    risingTopics: Array<{ term: string; score: number; users: number; stars: number; opens: number }>;
+    negativeSignals: Array<{ term: string; ratio: number; users: number; negatives: number; regionalIgnored: number }>;
+    regionalTrends: Array<{ region: string; label: string; hotScore: number; users: number }>;
+    summaryLines: string[];
+  };
   trends: Array<{
     targetKey: string;
     targetType: "item" | "product" | "pref";
@@ -581,6 +590,72 @@ export function TierPolicySection({
               </div>
             )}
           </div>
+
+          {/* 多维行为信号与地域趋势摘要（SQL 预聚合，喂给 AI 蒸馏且支持管理员审阅） */}
+          {overview?.behaviorInsights && overview.behaviorInsights.totalEvents > 0 && (
+            <div className="space-y-2.5 border-t border-ink-100 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink-900">
+                  <Sparkles size={13} className="text-accent" />
+                  {t("多维行为信号与地域热点（时间衰减 · 防刷加权）")}
+                </div>
+                <span className="font-mono text-[11px] text-ink-500">
+                  {overview.behaviorInsights.activeUsers} {t("位活跃用户")} · {overview.behaviorInsights.totalEvents}{" "}
+                  {t("条去重行为事件")}
+                </span>
+              </div>
+
+              <div className="grid gap-2.5 md:grid-cols-3">
+                {overview.behaviorInsights.risingTopics.length > 0 && (
+                  <div className="rounded-lg border border-deal-border/60 bg-deal-subtle/35 p-2.5 text-[11.5px]">
+                    <div className="mb-1.5 font-semibold text-deal">{t("高点击/高收藏上升词")}</div>
+                    <div className="space-y-1">
+                      {overview.behaviorInsights.risingTopics.map((item) => (
+                        <div key={item.term} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-ink-900">{item.term}</span>
+                          <span className="shrink-0 font-mono text-[10.5px] text-ink-500">
+                            ★{item.stars} · ↗{item.opens} · {item.users}人
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {overview.behaviorInsights.negativeSignals.length > 0 && (
+                  <div className="rounded-lg border border-alert-border/60 bg-alert-subtle/35 p-2.5 text-[11.5px]">
+                    <div className="mb-1.5 font-semibold text-alert">{t("高频屏蔽/低兴趣信号")}</div>
+                    <div className="space-y-1">
+                      {overview.behaviorInsights.negativeSignals.map((item) => (
+                        <div key={item.term} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-ink-900">{item.term}</span>
+                          <span className="shrink-0 font-mono text-[10.5px] text-ink-500">
+                            负向{Math.round(item.ratio * 100)}% · {item.negatives}次
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {overview.behaviorInsights.regionalTrends.length > 0 && (
+                  <div className="rounded-lg border border-brand-border/60 bg-brand-subtle/35 p-2.5 text-[11.5px]">
+                    <div className="mb-1.5 font-semibold text-accent">{t("地域限定热点（已隔离跨区）")}</div>
+                    <div className="space-y-1">
+                      {overview.behaviorInsights.regionalTrends.map((r) => (
+                        <div key={r.region} className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-ink-900">{r.label}</span>
+                          <span className="shrink-0 font-mono text-[10.5px] text-ink-500">
+                            热度{r.hotScore} · {r.users}人
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 热门群体调级偏好趋势（支持管理员一键采纳为 P3 默认规则） */}
           {overview && overview.trends.length > 0 && (

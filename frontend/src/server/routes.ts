@@ -126,6 +126,9 @@ import {
   hasActiveTierOverrides,
   listUserTierPreferences,
   recomputeAllCrowdConsensus,
+  recordBatchItemBehaviorEvents,
+  recordBlockBehaviorByPattern,
+  recordItemBehaviorEvent,
   resolveSingleItemTier,
   resolveTierActorId,
   resolveTiersForItems,
@@ -134,6 +137,7 @@ import {
   setUserItemTier,
   toggleUserTierPreference,
   upsertUserTierPreference,
+  type BehaviorEventType,
 } from "./tier-engine.ts";
 import { isDealTier, type DealTier } from "../shared/deal-tier.ts";
 import { isTierPrefMatchType, type AdminTierPolicy, type TierPrefMatchType } from "../shared/tier-engine.ts";
@@ -885,6 +889,11 @@ export function registerApi(app: Hono) {
       return next();
     }
 
+    // 行为事件轻量埋点：已登录/自建用户记入群体行为流，公开站未登录访客由处理器静默忽略（避免产生 401 报错）
+    if (method === "POST" && path === "/api/tier/events") {
+      return next();
+    }
+
     // 个人调级与偏好接口：公开站登录用户写本人层；自建站仅管理员（或无 ADMIN_TOKEN 时的本机用户）可写
     if (path.startsWith("/api/tier/")) {
       if (identity.siteMode === "public") {
@@ -1277,6 +1286,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (!sets.length) return c.json({ error: "nothing to update" }, 400);
     params.push(id);
     run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, ...params);
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId !== null) {
+      if (body.starred === true) recordItemBehaviorEvent({ itemId: id, userId: actorUserId, eventType: "star" });
+      if (body.status === "ignored") recordItemBehaviorEvent({ itemId: id, userId: actorUserId, eventType: "ignore" });
+    }
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
     return row ? c.json(shape(row)) : c.json({ error: "not found" }, 404);
   });
@@ -1295,9 +1309,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       case "unread":
         run(`UPDATE items SET read_at = NULL WHERE id IN (${ph})`, ...ids);
         break;
-      case "ignore":
+      case "ignore": {
         run(`UPDATE items SET status = 'ignored' WHERE id IN (${ph})`, ...ids);
+        const actorUserId = resolveTierActorId(identityOf(c));
+        if (actorUserId !== null) recordBatchItemBehaviorEvents(actorUserId, ids, "ignore");
         break;
+      }
       case "restore":
         run(`UPDATE items SET status = 'active' WHERE id IN (${ph})`, ...ids);
         break;
@@ -1380,6 +1397,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       scope,
       now,
     );
+    if (mode === "keyword") {
+      const actorUserId = resolveTierActorId(identityOf(c));
+      if (actorUserId !== null) recordBlockBehaviorByPattern(actorUserId, pattern, scope);
+    }
     return c.json({ ok: true });
   });
 
@@ -2305,6 +2326,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     else if (body.status === "active") patch.hidden = false;
     if (!Object.keys(patch).length) return c.json({ error: "nothing to update" }, 400);
     upsertUserState(userId, itemId, patch);
+    if (patch.starred === true) recordItemBehaviorEvent({ itemId, userId, eventType: "star" });
+    if (patch.hidden === true) recordItemBehaviorEvent({ itemId, userId, eventType: "ignore" });
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", itemId);
     if (!row) return c.json({ error: "not found" }, 404);
     const shaped = shape(row, loadUserSubscriptions(userId));
@@ -2324,6 +2347,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       else if (body.action === "restore") upsertUserState(userId, itemId, { hidden: false });
       else return c.json({ error: "unsupported action" }, 400);
     }
+    if (body.action === "ignore") recordBatchItemBehaviorEvents(userId, ids, "ignore");
     return c.json({ ok: true, updated: ids.length });
   });
 
@@ -2444,6 +2468,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       "INSERT INTO user_block_rules (user_id, pattern, mode, scope, enabled, created_at) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(user_id, pattern, scope) DO UPDATE SET mode = excluded.mode, enabled = 1",
       userId, pattern, mode, scope, now,
     );
+    recordBlockBehaviorByPattern(userId, pattern, scope);
     return c.json({ ok: true });
   });
 
@@ -2842,6 +2867,29 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   /* ---- 5 级分层调级引擎（P1 用户单条 > P2 用户偏好 > P3 管理员全站默认 > P4 大数据共识 > P5 AI 初始） ---- */
 
   // P1: 用户单条手动调级（仅影响当前用户，永久高于管理员与大数据默认，并匿名汇入大数据共识池）
+  app.post("/api/tier/events", async (c) => {
+    const actorUserId = resolveTierActorId(identityOf(c));
+    if (actorUserId === null) return c.json({ ok: true, recorded: false });
+    const body = (await c.req.json().catch(() => null)) as {
+      itemId?: unknown;
+      eventType?: unknown;
+      region?: unknown;
+    } | null;
+    const itemId = Number(body?.itemId);
+    const validTypes = new Set<BehaviorEventType>(["open_url", "star", "ignore", "block", "tier_vote"]);
+    if (!Number.isSafeInteger(itemId) || itemId < 1 || typeof body?.eventType !== "string" || !validTypes.has(body.eventType as BehaviorEventType)) {
+      return c.json({ error: "参数无效" }, 400);
+    }
+    return c.json(
+      recordItemBehaviorEvent({
+        itemId,
+        userId: actorUserId,
+        eventType: body.eventType as BehaviorEventType,
+        region: typeof body.region === "string" ? body.region : undefined,
+      }),
+    );
+  });
+
   app.put("/api/tier/items/:id", async (c) => {
     const itemId = Number(c.req.param("id"));
     if (!Number.isSafeInteger(itemId) || itemId < 1) return c.json({ error: "条目 ID 无效" }, 400);

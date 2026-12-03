@@ -56,6 +56,9 @@ export const EN_ITEMVIEW: Record<string, string> = {
   "打开原帖领取": "Open post to claim",
   "标未读": "Mark unread",
   "标已读": "Mark read",
+  "点选 · 越用越准": "Click · smarter over time",
+  "点选校准推送 · 越点越准（自动汇入趋势分析）": "Click to calibrate push · smarter over time (auto-feeds trend analytics)",
+  "点击左侧档位可立即校准你的推送优先级；多用户持续点选与收藏还会汇入群体趋势，让智能分级越用越准": "Clicking a tier immediately calibrates your push priority; ongoing user picks and stars also feed crowd trends to improve classification accuracy.",
 
   /* ---------------- 快捷屏蔽弹窗 ---------------- */
   "屏蔽处理": "Block this item",

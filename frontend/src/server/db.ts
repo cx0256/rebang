@@ -768,6 +768,23 @@ const MIGRATIONS: string[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
+  // 20+: 用户行为反馈事件流（点击打开、收藏、屏蔽、不感兴趣、手动调级），按 (item, user, type, day) 去重后供异步统计与 AI 蒸馏
+  `
+  CREATE TABLE IF NOT EXISTS item_behavior_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id    INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL DEFAULT 0,
+    event_type TEXT    NOT NULL,
+    region     TEXT,
+    weight     REAL    NOT NULL DEFAULT 1.0,
+    day_bucket TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    UNIQUE(item_id, user_id, event_type, day_bucket)
+  );
+  CREATE INDEX IF NOT EXISTS idx_item_behavior_created ON item_behavior_events(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_item_behavior_item ON item_behavior_events(item_id, event_type);
+  CREATE INDEX IF NOT EXISTS idx_item_behavior_type_time ON item_behavior_events(event_type, created_at DESC);
+  `,
 ];
 
 export function dbPath(): string {

@@ -188,7 +188,7 @@ function applyVerdictToItem(itemId: number, verdict: AiVerdict, fallbackModel = 
         ? Math.min(5, Math.max(1, Math.round(verdict.confidence)))
         : 4;
     const baseNeedsReview =
-      cur.source_id === "xianbao-fun"
+      cur.source_id === "xianbao-fun" || cur.source_id === "zhetaoke-qun"
         ? false
         : shouldQueueForReview({
             keep: effectiveKeep,
@@ -719,6 +719,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
     const byPlatform: Record<DealPlatform, number> = { jd: 0, taobao: 0, pdd: 0, waimai: 0, other: 0 };
     const byChannel: Record<DealChannel, number> = {
       haodan: 0,
+      zhetaoke: 0,
       weibo: 0,
       coolapk: 0,
       zhuanke: 0,
@@ -885,6 +886,7 @@ export function offlineAiStats(filter: OfflineStatsFilter = {}): OfflineAiStats 
   );
   const byChannel: Record<DealChannel, number> = {
     haodan: 0,
+    zhetaoke: 0,
     weibo: 0,
     coolapk: 0,
     zhuanke: 0,

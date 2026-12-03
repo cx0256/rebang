@@ -249,6 +249,8 @@ const IGNORE_HOSTS = new Set([
   "new.xianbao.fun",
   "xianbao.fun",
   "www.xianbao.fun",
+  "www.zhetaoke.com",
+  "api.zhetaoke.com",
   "linux.do",
   "www.v2ex.com",
   "v2ex.com",

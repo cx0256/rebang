@@ -23,6 +23,7 @@ import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { ensurePriceHistoryBootstrapped, repairMispricedItemsOnce } from "./enrich/price-history.ts";
+import { flushPendingCrowdRecomputes } from "./tier-engine.ts";
 import { ensureDealFacetsBootstrapped } from "./enrich/deal-facets.ts";
 import { refreshTitleAliasMap } from "./enrich/alias.ts";
 
@@ -169,6 +170,11 @@ if (server instanceof HttpServer) {
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
+    try {
+      flushPendingCrowdRecomputes();
+    } catch {
+      /* ignore */
+    }
     server.close();
     Promise.race([releaseFlareSession(), new Promise((r) => setTimeout(r, 800))]).finally(() => {
       process.exit(0);

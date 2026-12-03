@@ -132,6 +132,7 @@ const SOURCE_LABEL: Record<string, string> = {
   "rss-freesteamkeys": t("FreeSteamKeys · Steam 限免"),
   "rss-ghxi": t("果核剥壳 · 免费软件"),
   "xianbao-fun": t("线报酷 · 实物福利"),
+  "zhetaoke-qun": t("折淘客群 · QQ/微信线报"),
 };
 
 let SOURCE_NAMES: Record<string, string> = { ...SOURCE_LABEL };

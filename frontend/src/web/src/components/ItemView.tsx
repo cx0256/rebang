@@ -9,6 +9,9 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileText,
+  Flame,
+  Heart,
   Link2,
   Loader2,
   RefreshCw,
@@ -22,6 +25,7 @@ import {
   Trash2,
   TrendingDown,
   X,
+  Zap,
 } from "lucide-react";
 import { KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, expiresLabel, extractBlockCandidates, timeAgo } from "../lib/sources.ts";
 import { DEAL_TIER_META } from "../../../shared/deal-tier.ts";
@@ -37,6 +41,55 @@ import { useNow } from "../lib/clock.ts";
 export function RelativeTime({ iso, className = "" }: { iso: string | null | undefined; className?: string }) {
   useNow();
   return <span className={className}>{timeAgo(iso)}</span>;
+}
+
+/** 记录外链点击行为信号（keepalive 保证页面跳走也能稳定落库；未登录访客由服务端静默忽略）。 */
+function trackItemOpen(itemId: number): void {
+  fetch("/api/tier/events", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ itemId, eventType: "open_url" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+function formatDrawerDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.replace("T", " ").slice(0, 19);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const URL_SPLIT_RE = /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)/g;
+
+/** 将纯文本快照中的 http(s) 链接自动渲染为可点击外链，保留原有换行 */
+function RichDealText({ text }: { text: string }) {
+  const parts = text.split(URL_SPLIT_RE);
+  return (
+    <>
+      {parts.map((part, idx) => {
+        if (idx % 2 === 1 && /^https?:\/\//i.test(part)) {
+          const clean = part.replace(/[),.;:!?]+$/, "");
+          const trail = part.slice(clean.length);
+          return (
+            <span key={idx}>
+              <a
+                href={clean}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="break-all font-medium text-accent underline decoration-accent/35 underline-offset-2 transition-colors hover:decoration-accent focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                {clean}
+              </a>
+              {trail}
+            </span>
+          );
+        }
+        return <span key={idx}>{part}</span>;
+      })}
+    </>
+  );
 }
 
 export function CodeChip({ code, onCopy }: { code: string; onCopy: (code: string) => void }) {
@@ -193,6 +246,7 @@ function AiQualityBadge({ item }: { item: Item }) {
       </span>
     );
   }
+  if (item.category !== "offline") return null;
   const q = item.ai?.quality ?? item.ai_quality;
   const tr = item.tierResolution;
   const tier: DealTier | null =
@@ -292,20 +346,32 @@ export function CompactRow({
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
   const isHumanRejected = aiRejected && item.ai?.humanAction === "override_reject";
+  const isOffline = item.category === "offline";
   const showPrice = item.kind !== "news" && item.kind !== "info";
   const topPick = !item.read && !aiRejected && ((item.ai?.quality ?? item.ai_quality ?? 0) >= 5 || item.score >= 88);
   const name = sourceName(item.source_id);
+  const displaySourceName = isOffline ? name.replace(/\s*·\s*实物福利$/, "") : name;
   const rawCategoryLabel = categoryLabelForKind(item.category, item.kind);
   const categoryLabel = t(rawCategoryLabel);
-  // 「其它 / 其它资讯」是兜底分类，挂在每一行上只会制造噪音
-  const showCategory = rawCategoryLabel !== "其它" && rawCategoryLabel !== "其它资讯";
+  // 「其它 / 其它资讯」是兜底分类，挂在每一行上只会制造噪音；实物福利频道本身即实物，不再重复输出
+  const showCategory = !isOffline && rawCategoryLabel !== "其它" && rawCategoryLabel !== "其它资讯";
+  const dealPlatforms = isOffline ? formatDealPlatformLabels(item.deal_platform) : [];
+  const dealChannel = isOffline ? formatDealChannelLabel(item.deal_channel) : null;
+  const aiTip = [
+    item.ai?.reason ?? "",
+    item.ai?.model ? `模型：${item.ai.model}` : "",
+    typeof item.ai?.confidence === "number" ? `信心 ${item.ai.confidence}/5` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div
       onClick={() => onOpen(item)}
       data-read={item.read}
       className={
-        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 py-3 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-3 sm:pr-5 sm:pl-5 " +
+        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:pr-5 sm:pl-5 " +
+        (isOffline ? "py-2 sm:py-2.5 " : "py-3 sm:py-3 ") +
         (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
         (aiRejected
           ? "shadow-[inset_3px_0_0_0_var(--color-alert)] bg-alert-subtle/15 "
@@ -340,7 +406,7 @@ export function CompactRow({
 
       {/* 主信息 */}
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
           <button
             type="button"
             onClick={(event) => { event.stopPropagation(); onOpen(item); }}
@@ -354,30 +420,16 @@ export function CompactRow({
           <span className="flex flex-wrap items-center gap-1 sm:contents">
             <AiQualityBadge item={item} />
             <PriceSignalBadge item={item} />
-            {item.category === "offline" &&
-              formatDealPlatformLabels(item.deal_platform).map((pl) => (
-                <span
-                  key={pl}
-                  className="shrink-0 rounded border border-ink-200 bg-surface px-1.5 py-0.2 text-[10.5px] font-medium text-ink-600"
-                >
-                  {pl}
-                </span>
-              ))}
-            {item.category === "offline" && formatDealChannelLabel(item.deal_channel) && (
-              <span className="shrink-0 rounded bg-ink-100 px-1.5 py-0.2 text-[10.5px] text-ink-500">
-                {formatDealChannelLabel(item.deal_channel)}
-              </span>
-            )}
-            <KindBadge kind={item.kind} category={item.category} inline />
+            {!isOffline && <KindBadge kind={item.kind} category={item.category} inline />}
             {showPrice && <PriceBadge item={item} inline />}
             {showPrice && <ObtainBadge obtain={item.obtain} inline />}
           </span>
-          {matched.length > 0 && (
+          {!isOffline && matched.length > 0 && (
             <span className="rounded bg-code-subtle px-1.5 py-0.5 text-[11px] font-medium text-code">
               {t("命中：")}{matched.join("/")}
             </span>
           )}
-          {(item.dupCount ?? 1) > 1 && (
+          {!isOffline && (item.dupCount ?? 1) > 1 && (
             <button
               type="button"
               onClick={(e) => {
@@ -398,60 +450,124 @@ export function CompactRow({
           )}
         </div>
 
-        <div className="row-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] text-ink-500">
-          <span className="max-w-[45%] truncate font-medium text-ink-700">{name}</span>
-          {showCategory && (
-            <>
-              <MetaSep />
-              <span className="max-w-[40%] truncate">{categoryLabel}</span>
-            </>
-          )}
-          {exp && (
-            <>
-              <MetaSep />
-              <span className={"shrink-0 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
-                {exp.text}
+        {isOffline && !aiRejected ? (
+          /* 实物福利高密度第二行：来源/平台/渠道/多源 与 单行 AI 分析同排融合，桌面端严格压缩到 2 行 */
+          <div className="row-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-tight text-ink-500 sm:flex-nowrap">
+            <div className="flex shrink-0 items-center gap-1">
+              <span className="max-w-[110px] truncate font-medium text-ink-700" title={name}>
+                {displaySourceName}
               </span>
-            </>
-          )}
-          <MetaSep className="sm:hidden" />
-          <span className="shrink-0 tabular-nums text-ink-400 sm:hidden">
-            <RelativeTime iso={item.published_at ?? item.first_seen_at} />
-          </span>
-        </div>
-        {aiRejected ? (
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-relaxed text-ink-600">
-            <span className="inline-flex items-center gap-1 text-alert">
-              <ShieldAlert size={11} className="shrink-0" />
-              <span className="font-medium">
-                {isHumanRejected
-                  ? (item.ai?.humanReason ? `拦截理由：${item.ai.humanReason}` : "管理员手动误放拦截")
-                  : (item.ai?.reason ? `拦截原因：${item.ai.reason}` : "AI 判定低质 / 非目标福利")}
+              {dealPlatforms.slice(0, 2).map((pl) => (
+                <span
+                  key={pl}
+                  className="shrink-0 rounded border border-ink-200/80 bg-surface px-1 py-0 text-[10.5px] font-medium text-ink-600"
+                >
+                  {pl}
+                </span>
+              ))}
+              {dealChannel && !displaySourceName.includes(dealChannel) && (
+                <span className="hidden shrink-0 rounded bg-ink-100 px-1 py-0 text-[10.5px] text-ink-500 sm:inline-block">
+                  {dealChannel}
+                </span>
+              )}
+              {item.kind && item.kind !== "deal" && <KindBadge kind={item.kind} category={item.category} inline />}
+              {(item.dupCount ?? 1) > 1 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onToggleRelated?.(item.id);
+                  }}
+                  title={t("同一福利被多个源报道，点击看全部来源")}
+                  className="shrink-0 rounded bg-brand-subtle px-1.5 py-0 text-[10.5px] font-medium text-accent hover:bg-ink-200/70"
+                >
+                  {expanded ? t("收起") : t("{n} 个来源", { n: item.dupCount ?? 1 })}
+                </button>
+              )}
+              {matched.length > 0 && (
+                <span className="hidden shrink-0 rounded bg-code-subtle px-1 py-0 text-[10.5px] font-medium text-code md:inline-block">
+                  {matched[0]}
+                </span>
+              )}
+              {exp && (
+                <span className={"shrink-0 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
+                  · {exp.text}
+                </span>
+              )}
+              <span className="shrink-0 tabular-nums text-ink-400 sm:hidden">
+                · <RelativeTime iso={item.published_at ?? item.first_seen_at} />
               </span>
-            </span>
-            {isHumanRejected && item.ai?.reason && item.ai.reason !== item.ai.humanReason && (
-              <span className="truncate text-ink-400">· 原 AI：{item.ai.reason}</span>
-            )}
-            {item.ai?.model && (
-              <span className="rounded bg-ink-100 px-1.5 py-0.2 font-mono text-[10.5px] text-ink-500">
-                {item.ai.model}
-              </span>
-            )}
-            {typeof item.ai?.confidence === "number" && (
-              <span className="font-mono text-[10.5px] text-ink-400">信心 {item.ai.confidence}/5</span>
-            )}
-            {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
-              <span className="text-[11px] text-ink-400">
-                · 拦截于 <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
-              </span>
+            </div>
+            {showSummary && item.ai?.reason && (
+              <div
+                title={aiTip}
+                className="row-summary flex min-w-0 flex-1 items-center gap-1 text-[11.5px] text-ink-500"
+              >
+                <span className="shrink-0 text-ink-300" aria-hidden="true">·</span>
+                <Sparkles size={11} className="shrink-0 text-deal/85" aria-hidden="true" />
+                <span className="min-w-0 truncate">{item.ai.reason}</span>
+              </div>
             )}
           </div>
-        ) : showSummary && item.ai?.reason ? (
-          <p title={item.ai.reason} className="row-summary mt-1 flex items-center gap-1 text-[12px] leading-relaxed text-ink-500">
-            <Sparkles size={11} className="shrink-0 text-accent/80" />
-            <span className="truncate">{item.ai.reason}</span>
-          </p>
-        ) : null}
+        ) : (
+          <>
+            <div className="row-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] text-ink-500">
+              <span className="max-w-[45%] truncate font-medium text-ink-700">{displaySourceName}</span>
+              {showCategory && (
+                <>
+                  <MetaSep />
+                  <span className="max-w-[40%] truncate">{categoryLabel}</span>
+                </>
+              )}
+              {exp && (
+                <>
+                  <MetaSep />
+                  <span className={"shrink-0 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
+                    {exp.text}
+                  </span>
+                </>
+              )}
+              <MetaSep className="sm:hidden" />
+              <span className="shrink-0 tabular-nums text-ink-400 sm:hidden">
+                <RelativeTime iso={item.published_at ?? item.first_seen_at} />
+              </span>
+            </div>
+            {aiRejected ? (
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-relaxed text-ink-600">
+                <span className="inline-flex items-center gap-1 text-alert">
+                  <ShieldAlert size={11} className="shrink-0" />
+                  <span className="font-medium">
+                    {isHumanRejected
+                      ? (item.ai?.humanReason ? `拦截理由：${item.ai.humanReason}` : "管理员手动误放拦截")
+                      : (item.ai?.reason ? `拦截原因：${item.ai.reason}` : "AI 判定低质 / 非目标福利")}
+                  </span>
+                </span>
+                {isHumanRejected && item.ai?.reason && item.ai.reason !== item.ai.humanReason && (
+                  <span className="truncate text-ink-400">· 原 AI：{item.ai.reason}</span>
+                )}
+                {item.ai?.model && (
+                  <span className="rounded bg-ink-100 px-1.5 py-0.2 font-mono text-[10.5px] text-ink-500">
+                    {item.ai.model}
+                  </span>
+                )}
+                {typeof item.ai?.confidence === "number" && (
+                  <span className="font-mono text-[10.5px] text-ink-400">信心 {item.ai.confidence}/5</span>
+                )}
+                {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+                  <span className="text-[11px] text-ink-400">
+                    · 拦截于 <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
+                  </span>
+                )}
+              </div>
+            ) : showSummary && item.ai?.reason ? (
+              <p title={aiTip} className="row-summary mt-1 flex items-center gap-1 text-[12px] leading-relaxed text-ink-500">
+                <Sparkles size={11} className="shrink-0 text-accent/80" />
+                <span className="min-w-0 truncate">{item.ai.reason}</span>
+              </p>
+            ) : null}
+          </>
+        )}
       </div>
 
       {/* 右端：兑换码 & 快捷操作 & 相对时间 */}
@@ -509,6 +625,7 @@ export function CompactRow({
             target="_blank"
             rel="noreferrer noopener"
             onClick={() => {
+              trackItemOpen(item.id);
               if (!item.read) onPatch(item.id, { read: true });
             }}
             className="rounded-md p-2 text-ink-400 transition-colors hover:bg-ink-100 hover:text-ink-950 sm:p-1.5"
@@ -581,6 +698,7 @@ export function ItemCard({
   expanded?: boolean;
   relatedItems?: (Item & { sourceName?: string })[];
 }) {
+  const isOffline = item.category === "offline";
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
@@ -679,8 +797,29 @@ export function ItemCard({
           {item.title}
         </h3>
 
+        {isOffline && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-ink-500">
+            <span
+              className="inline-flex items-center gap-1 font-mono text-ink-700 tabular-nums"
+              title={`${t("发布时间")}: ${formatDrawerDateTime(item.published_at ?? item.first_seen_at)}`}
+            >
+              <Clock3 size={11} className="text-accent" aria-hidden="true" />
+              {formatDrawerDateTime(item.published_at ?? item.first_seen_at).slice(5)}
+            </span>
+            <RelativeTime
+              iso={item.published_at ?? item.first_seen_at}
+              className="rounded bg-brand-subtle px-1.5 py-0.2 text-[10.5px] font-medium text-accent tabular-nums"
+            />
+            {exp && (
+              <span className={"inline-flex items-center gap-1 truncate " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
+                · {exp.text}
+              </span>
+            )}
+          </div>
+        )}
+
         {aiRejected && (
-          <div className="mt-1.5 rounded-md border border-alert-border/40 bg-alert-subtle/40 px-2 py-1.5 text-[11.5px] leading-relaxed text-ink-700">
+          <div className={(isOffline ? "mt-2" : "mt-1.5") + " rounded-md border border-alert-border/40 bg-alert-subtle/40 px-2 py-1.5 text-[11.5px] leading-relaxed text-ink-700"}>
             <div className="flex items-start gap-1 text-alert">
               <ShieldAlert size={12} className="mt-0.5 shrink-0" />
               <span className="line-clamp-2 font-medium">
@@ -703,7 +842,7 @@ export function ItemCard({
         )}
 
         {item.summary && (
-          <p className="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-ink-600">{item.summary}</p>
+          <p className={(isOffline ? "mt-2" : "mt-1.5") + " line-clamp-2 text-[13px] leading-relaxed text-ink-600"}>{item.summary}</p>
         )}
 
         {(matched.length > 0 || codes.length > 0 || item.ai?.reason || (item.dupCount ?? 1) > 1) && (
@@ -739,17 +878,19 @@ export function ItemCard({
         )}
 
         <div
-          className="mt-auto flex items-center justify-between gap-2 border-t border-ink-100 pt-2.5 text-[12px] text-ink-400"
+          className={"mt-auto flex items-center gap-2 border-t border-ink-100 pt-2.5 text-[12px] text-ink-400 " + (isOffline ? "justify-end" : "justify-between")}
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="tabular-nums"><RelativeTime iso={item.published_at ?? item.first_seen_at} /></span>
-            {exp && (
-              <span className={"inline-flex items-center gap-1 truncate " + (exp.urgent ? "font-medium text-code" : "")}>
-                <Clock3 size={11} /> {exp.text}
-              </span>
-            )}
-          </div>
+          {!isOffline && (
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="tabular-nums"><RelativeTime iso={item.published_at ?? item.first_seen_at} /></span>
+              {exp && (
+                <span className={"inline-flex items-center gap-1 truncate " + (exp.urgent ? "font-medium text-code" : "")}>
+                  <Clock3 size={11} /> {exp.text}
+                </span>
+              )}
+            </div>
+          )}
           <div className="flex shrink-0 items-center gap-0.5">
             {aiRejected && onQuickRestore && (
               <button
@@ -777,6 +918,7 @@ export function ItemCard({
               target="_blank"
               rel="noreferrer noopener"
               onClick={() => {
+                trackItemOpen(item.id);
                 if (!item.read) onPatch(item.id, { read: true });
               }}
               className="rounded-md p-1.5 text-ink-400 hover:bg-ink-100 hover:text-ink-950"
@@ -900,6 +1042,7 @@ export function ItemDetailDrawer({
   onAdminTierClear?: (itemId: number) => Promise<void>;
   onOpenTierPreferences?: () => void;
 }) {
+  const isOffline = item.category === "offline";
   const exp = expiresLabel(item.expires_at);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const dialogRef = useRef<HTMLElement | null>(null);
@@ -919,6 +1062,7 @@ export function ItemDetailDrawer({
   const [affError, setAffError] = useState<string | null>(null);
   const [affResult, setAffResult] = useState<AffiliateConvertResponse | null>(null);
   const [affCopied, setAffCopied] = useState(false);
+  const [contentCopied, setContentCopied] = useState(false);
   const runAffiliateConvert = async (bypassCache = false) => {
     setAffLoading(true);
     setAffError(null);
@@ -968,6 +1112,7 @@ export function ItemDetailDrawer({
     setAffResult(null);
     setAffError(null);
     setAffCopied(false);
+    setContentCopied(false);
     let alive = true;
     fetch(`/api/items/${item.id}/price-history`)
       .then((r) => (r.ok ? r.json() : null))
@@ -1013,6 +1158,73 @@ export function ItemDetailDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, hasPrev, hasNext, onPrev, onNext]);
 
+  const aiMetaParts = item.ai
+    ? [
+        item.ai.model ?? "",
+        typeof item.ai.confidence === "number" ? `${t("信心")} ${item.ai.confidence}/5` : "",
+        item.ai.humanReviewed ? t("已人工复核学习") : "",
+      ].filter(Boolean)
+    : [];
+  const aiMetaTitle = aiMetaParts.join(" · ");
+  const aiVerdictBanner = item.ai?.reason ? (
+    <div
+      className={
+        "flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-[12px] " +
+        (item.ai.keep === false
+          ? "border-ink-200 bg-ink-100/70 text-ink-600"
+          : "border-deal-border bg-deal-subtle/70 text-deal")
+      }
+    >
+      <span
+        tabIndex={aiMetaParts.length > 0 ? 0 : undefined}
+        title={aiMetaTitle || undefined}
+        aria-label={aiMetaTitle || undefined}
+        className={
+          "group/aimeta relative inline-flex shrink-0 items-center justify-center rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent " +
+          (aiMetaParts.length > 0 ? "cursor-help" : "")
+        }
+      >
+        <Sparkles size={14} className={item.ai.keep === false ? "text-ink-500" : "text-deal"} aria-hidden="true" />
+        {aiMetaParts.length > 0 && (
+          <span
+            role="tooltip"
+            className="pointer-events-none invisible absolute top-full left-0 z-20 mt-1.5 flex w-max max-w-[260px] flex-wrap items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-2.5 py-1.5 text-[11px] font-normal text-ink-800 opacity-0 shadow-md transition-opacity duration-150 group-hover/aimeta:visible group-hover/aimeta:opacity-100 group-focus-within/aimeta:visible group-focus-within/aimeta:opacity-100"
+          >
+            {item.ai.model && (
+              <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-ink-700">{item.ai.model}</span>
+            )}
+            {typeof item.ai.confidence === "number" && (
+              <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-ink-700">
+                {t("信心")} {item.ai.confidence}/5
+              </span>
+            )}
+            {item.ai.humanReviewed && (
+              <span className="rounded bg-brand-subtle px-1.5 py-0.5 font-medium text-accent">
+                {t("已人工复核学习")}
+              </span>
+            )}
+          </span>
+        )}
+      </span>
+      <span className="min-w-0 flex-1 leading-relaxed">
+        <strong>{item.manualClassification ? t("原 AI 说明：") : t("AI 判定：")}</strong>
+        {!item.manualClassification &&
+          (item.ai.keep === false
+            ? t("低价值/水帖 · ")
+            : item.kind === "news"
+              ? t("重要新闻 · ")
+              : item.kind === "info"
+                ? t("行业资讯 · ")
+                : item.kind === "opensource"
+                  ? t("开源项目 · ")
+                  : item.kind === "deal"
+                    ? t("特价好价 · ")
+                    : t("可领取福利 · "))}
+        {item.ai.reason}
+      </span>
+    </div>
+  ) : null;
+
   return (
     <div className="backdrop-enter fixed inset-0 z-50 flex justify-end bg-overlay backdrop-blur-[1px]" onClick={onClose}>
       <aside
@@ -1021,512 +1233,304 @@ export function ItemDetailDrawer({
         aria-modal="true"
         aria-label={t("资源详情")}
         tabIndex={-1}
-        className="drawer-enter drawer-shadow outline-none flex h-full w-full flex-col border-ink-200 bg-surface sm:max-w-[500px] sm:border-l"
+        className={
+          "drawer-enter drawer-shadow outline-none flex h-full w-full flex-col border-ink-200 bg-surface sm:border-l " +
+          (isOffline ? "sm:max-w-[520px]" : "sm:max-w-[500px]")
+        }
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
-        <div className="flex items-center justify-between border-b border-ink-100 px-4 py-3 sm:px-5 sm:py-3.5">
-          <div className="flex items-center gap-1.5">
-            <div className="flex items-center rounded-lg border border-ink-200 bg-surface">
-              <button
-                type="button"
-                disabled={!hasPrev}
-                onClick={onPrev}
-                className="-mr-px rounded-l-lg p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-900 disabled:text-ink-300 disabled:hover:bg-transparent"
-                title={t("上一条 (↑)")}
-                aria-label={t("上一条")}
-              >
-                <ChevronUp size={16} />
-              </button>
-              <button
-                type="button"
-                disabled={!hasNext}
-                onClick={onNext}
-                className="rounded-r-lg border-l border-ink-200 p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-900 disabled:text-ink-300 disabled:hover:bg-transparent"
-                title={t("下一条 (↓)")}
-                aria-label={t("下一条")}
-              >
-                <ChevronDown size={16} />
-              </button>
+        {isOffline ? (
+          <div className="flex items-center justify-between gap-2 border-b border-ink-200/80 bg-surface px-4 py-2.5 sm:px-5 sm:py-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="flex shrink-0 items-center rounded-lg border border-ink-200 bg-surface-hover/70">
+                <button
+                  type="button"
+                  disabled={!hasPrev}
+                  onClick={onPrev}
+                  className="-mr-px cursor-pointer rounded-l-lg p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:text-ink-300 disabled:hover:bg-transparent"
+                  title={t("上一条 (↑)")}
+                  aria-label={t("上一条")}
+                >
+                  <ChevronUp size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasNext}
+                  onClick={onNext}
+                  className="cursor-pointer rounded-r-lg border-l border-ink-200 p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:text-ink-300 disabled:hover:bg-transparent"
+                  title={t("下一条 (↓)")}
+                  aria-label={t("下一条")}
+                >
+                  <ChevronDown size={15} aria-hidden="true" />
+                </button>
+              </div>
+              <span className="truncate text-[12px] font-medium text-ink-700">{sourceName(item.source_id)}</span>
+              {formatDealPlatformLabels(item.deal_platform).map((pl) => (
+                <span
+                  key={pl}
+                  className="hidden shrink-0 rounded-md border border-ink-200 bg-surface-hover px-1.5 py-0.5 text-[10.5px] font-medium text-ink-600 sm:inline-flex"
+                >
+                  {pl}
+                </span>
+              ))}
+              {formatDealChannelLabel(item.deal_channel) && (
+                <span className="hidden shrink-0 rounded-md bg-ink-100 px-1.5 py-0.5 text-[10.5px] text-ink-500 sm:inline-flex">
+                  {formatDealChannelLabel(item.deal_channel)}
+                </span>
+              )}
             </div>
-            <span className="ml-2 text-[12px] text-ink-500">{sourceName(item.source_id)}</span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="shrink-0 cursor-pointer rounded-lg p-1.5 text-ink-500 transition-colors hover:bg-ink-100 hover:text-ink-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              title={t("关闭 (Esc)")}
+              aria-label={t("关闭")}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-ink-500 hover:bg-ink-100 hover:text-ink-900"
-            title={t("关闭 (Esc)")}
-          >
-            <X size={16} />
-          </button>
-        </div>
+        ) : (
+          <div className="flex items-center justify-between border-b border-ink-100 px-4 py-3 sm:px-5 sm:py-3.5">
+            <div className="flex items-center gap-1.5">
+              <div className="flex items-center rounded-lg border border-ink-200 bg-surface">
+                <button
+                  type="button"
+                  disabled={!hasPrev}
+                  onClick={onPrev}
+                  className="-mr-px rounded-l-lg p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-900 disabled:text-ink-300 disabled:hover:bg-transparent"
+                  title={t("上一条 (↑)")}
+                  aria-label={t("上一条")}
+                >
+                  <ChevronUp size={16} />
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasNext}
+                  onClick={onNext}
+                  className="rounded-r-lg border-l border-ink-200 p-1.5 text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-900 disabled:text-ink-300 disabled:hover:bg-transparent"
+                  title={t("下一条 (↓)")}
+                  aria-label={t("下一条")}
+                >
+                  <ChevronDown size={16} />
+                </button>
+              </div>
+              <span className="ml-2 text-[12px] text-ink-500">{sourceName(item.source_id)}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-ink-500 hover:bg-ink-100 hover:text-ink-900"
+              title={t("关闭 (Esc)")}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
 
         {/* 内容区 */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5">
+        <div
+          className={
+            "flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5 sm:py-5 " +
+            (isOffline ? "scroll-pb-4" : "")
+          }
+        >
           {loading && <p role="status" className="text-[12px] text-ink-500">{t("正在加载完整正文…")}</p>}
-          {error && <div role="alert" className="rounded-lg border border-alert-border bg-alert-subtle p-3 text-[12px] text-alert">{error} <button type="button" onClick={onRetry} className="ml-2 underline">{t("重试")}</button></div>}
-          <CoverImage src={item.image_url} className="aspect-[16/9] w-full rounded-lg border border-ink-100" />
-          <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-            <KindBadge kind={item.kind} category={item.category} />
-            {item.category && (
-              <span className="rounded bg-brand-subtle px-2 py-0.5 font-medium text-accent">
-                {t(categoryLabelForKind(item.category, item.kind))}
-              </span>
-            )}
-            {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
-            {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
-            <span className="rounded bg-ink-100 px-2 py-0.5 font-mono text-ink-700">
-              {t("评分")} {Math.round(item.score)}
-            </span>
-            {exp && (
-              <span className={"inline-flex items-center gap-1 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
-                <Clock3 size={11} /> {exp.text}
-              </span>
-            )}
-          </div>
+          {error && <div role="alert" className={(isOffline ? "rounded-xl" : "rounded-lg") + " border border-alert-border bg-alert-subtle p-3 text-[12px] text-alert"}>{error} <button type="button" onClick={onRetry} className="ml-2 underline">{t("重试")}</button></div>}
 
-          <h2 className="text-[17px] leading-snug font-semibold text-ink-950">{item.title}</h2>
+          {isOffline ? (
+            <>
+              <CoverImage src={item.image_url} className="aspect-[16/9] max-h-[205px] w-full rounded-xl border border-ink-200/80" />
 
-          {item.ai?.reason && (
-            <div
-              className={
-                "flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-[12px] " +
-                (item.ai.keep === false
-                  ? "border-ink-200 bg-ink-100/70 text-ink-600"
-                  : "border-deal-border bg-deal-subtle/70 text-deal")
-              }
-            >
-              <Sparkles size={14} className={item.ai.keep === false ? "text-ink-500" : "text-deal"} />
-              <div className="min-w-0 flex-1">
-                <span>
-                  <strong>{item.manualClassification ? t("原 AI 说明：") : t("AI 判定：")}</strong>
-                  {!item.manualClassification && (item.ai.keep === false
-                    ? t("低价值/水帖 · ")
-                    : item.kind === "news"
-                      ? t("重要新闻 · ")
-                      : item.kind === "info"
-                        ? t("行业资讯 · ")
-                        : item.kind === "opensource"
-                          ? t("开源项目 · ")
-                          : item.kind === "deal"
-                            ? t("特价好价 · ")
-                            : t("可领取福利 · "))}
-                  {item.ai.reason}
-                </span>
-                {(item.ai.model || typeof item.ai.confidence === "number" || item.ai.humanReviewed) && (
-                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] opacity-80">
-                    {item.ai.model && <span className="rounded bg-surface/80 px-1.5 py-0.5 font-mono">{item.ai.model}</span>}
-                    {typeof item.ai.confidence === "number" && (
-                      <span className="rounded bg-surface/80 px-1.5 py-0.5 font-mono">
-                        {t("信心")} {item.ai.confidence}/5
-                      </span>
-                    )}
-                    {item.ai.humanReviewed && (
-                      <span className="rounded bg-brand-subtle px-1.5 py-0.5 font-medium text-accent">
-                        {t("已人工复核学习")}
-                      </span>
+              {/* 头部区：价值信号 + 标题 + Bento 时间卡片 + #关联标签 */}
+              <div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                  {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
+                  <KindBadge kind={item.kind} category={item.category} />
+                  {item.category && (
+                    <span className="whitespace-nowrap rounded-md bg-brand-subtle px-2 py-0.5 text-[11px] font-medium text-accent">
+                      {t(categoryLabelForKind(item.category, item.kind))}
+                    </span>
+                  )}
+                  {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
+                  <span
+                    className={
+                      "ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums " +
+                      (item.score >= 70
+                        ? "border-deal-border/80 bg-deal-subtle/60 text-deal"
+                        : "border-ink-200 bg-surface-hover text-ink-600")
+                    }
+                    title={t("综合评分")}
+                  >
+                    {t("评分")} {Math.round(item.score)}
+                  </span>
+                </div>
+
+                <h2 className="mt-2.5 text-[19px] leading-[1.35] font-bold tracking-[-0.015em] text-ink-950 [text-wrap:balance] sm:text-[20px]">
+                  {item.title}
+                </h2>
+
+                {/* Swiss Bento 元信息卡：发布/截止突出显示，收录与来源 ID 紧凑归档 */}
+                <dl className="mt-3.5 overflow-hidden rounded-xl border border-ink-200 bg-surface-hover/70 text-[12px]">
+                  <div className="grid grid-cols-1 divide-y divide-ink-200/70 sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+                    <div className="px-3.5 py-2.5">
+                      <dt className="flex items-center gap-1.5 text-[11px] font-medium text-ink-500">
+                        <Clock3 size={12} className="text-accent" aria-hidden="true" />
+                        <span>{t("发布时间")}</span>
+                      </dt>
+                      <dd className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-[13px] font-semibold text-ink-950 tabular-nums">
+                          {formatDrawerDateTime(item.published_at)}
+                        </span>
+                        {(item.published_at || item.first_seen_at) && (
+                          <RelativeTime
+                            iso={item.published_at ?? item.first_seen_at}
+                            className="whitespace-nowrap rounded-md border border-brand-border/60 bg-brand-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-accent"
+                          />
+                        )}
+                      </dd>
+                    </div>
+                    <div className="px-3.5 py-2.5">
+                      <dt className="flex items-center justify-between gap-2 text-[11px] font-medium text-ink-500">
+                        <span>{t("截止时间")}</span>
+                        {exp && (
+                          <span className={"whitespace-nowrap text-[10.5px] font-semibold " + (exp.urgent ? "text-code" : "text-ink-500")}>
+                            {exp.text}
+                          </span>
+                        )}
+                      </dt>
+                      <dd className={"mt-1 font-mono text-[12.5px] tabular-nums " + (exp?.urgent ? "font-semibold text-code" : "font-medium text-ink-800")}>
+                        {formatDrawerDateTime(item.expires_at)}
+                      </dd>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-ink-200/70 bg-surface-muted/60 px-3.5 py-2 text-[11px] text-ink-500">
+                    {item.tags.length > 0 ? (
+                      <>
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <div className="inline-flex items-center gap-1">
+                            <dt>{t("收录")}</dt>
+                            <dd className="font-mono text-ink-700 tabular-nums">{formatDrawerDateTime(item.first_seen_at)}</dd>
+                          </div>
+                          <span aria-hidden="true" className="text-ink-300">·</span>
+                          <dd className="truncate font-mono text-ink-600" title={`${t("来源 ID")}: ${item.source_id}`}>
+                            {item.source_id}
+                          </dd>
+                        </div>
+                        <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+                          {item.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="inline-flex items-center whitespace-nowrap rounded-md border border-ink-200/80 bg-surface px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-ink-600"
+                            >
+                              <span className="mr-0.5 text-ink-400" aria-hidden="true">#</span>
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <dt>{t("收录时间")}</dt>
+                          <dd className="font-mono text-ink-700 tabular-nums">{formatDrawerDateTime(item.first_seen_at)}</dd>
+                        </div>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <dt className="shrink-0">{t("来源 ID")}</dt>
+                          <dd className="truncate font-mono text-ink-700">{item.source_id}</dd>
+                        </div>
+                      </>
                     )}
                   </div>
-                )}
+                </dl>
               </div>
-            </div>
-          )}
 
-          {/* 极简档位卡片：管理员默认「全站」且可选「误放拦截」；普通用户仅见 3 个正常档位 */}
-          {!loading && !error && (onUserTierSet || onAdminTierSet) && (() => {
-            const tr = item.tierResolution;
-            const rejectedByAdmission = item.ai?.keep === false || item.kind === "noise";
-            const isHumanRejected = rejectedByAdmission && item.ai?.humanAction === "override_reject";
-            const effTier = tr?.effectiveTier ?? item.deal_tier ?? item.ai?.tier ?? null;
-            const isAdminControls = Boolean(onAdminTierSet);
-            const siteMode = Boolean(onAdminTierSet && (rejectedByAdmission || tierTargetScope === "site" || !onUserTierSet));
-            const activeTier = rejectedByAdmission
-              ? null
-              : siteMode
-                ? (tr?.adminOverrideTier ?? tr?.defaultTier ?? effTier)
-                : effTier;
-            const canIntercept = Boolean(isAdminControls && onAiFeedback && (siteMode || rejectedByAdmission));
-            const tierOpts = [
-              { key: "urgent" as const, label: "🚨 紧急神车", cls: "border-alert-border/70 text-alert hover:bg-alert-subtle" },
-              { key: "high" as const, label: "🔥 高价值", cls: "border-deal-border/70 text-deal hover:bg-deal-subtle" },
-              { key: "daily" as const, label: "💙 日常羊毛", cls: "border-ink-200 text-ink-700 hover:bg-ink-100" },
-            ] as const;
-            const firstPlatform = (item.deal_platform ?? "").split(",")[0]?.trim();
-            const kwCandidates = extractBlockCandidates(item.title).slice(0, 4);
-            const hintText = rejectedByAdmission
-              ? ""
-              : siteMode
-                ? t("正在修改全站默认，不会覆盖用户已选")
-                : tr?.divergedFromDefault && tr.defaultTier
-                  ? t("默认是「{def}」，当前按你的选择显示", {
-                      def: DEAL_TIER_META[tr.defaultTier].shortLabel,
-                    })
-                  : tr?.matchedRule
-                    ? t("已自动套用规则：{rule}", { rule: tr.matchedRule })
-                    : "";
+              {/* AI 判定与正文区：简洁单行 AI 判定置顶于正文前，模型与信心悬浮星星展示 */}
+              {(aiVerdictBanner || item.summary || (item.content && item.content !== item.summary) || codes.length > 0) && (
+                <div className="space-y-4 empty:hidden">
+                  {aiVerdictBanner}
+                  {item.summary && (
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-ink-500 uppercase">
+                        {t("摘要")}
+                      </div>
+                      <p className="border-l-2 border-accent/35 pl-3.5 text-[13.5px] leading-[1.7] whitespace-pre-wrap text-ink-900 [text-wrap:pretty]">
+                        <RichDealText text={item.summary} />
+                      </p>
+                    </div>
+                  )}
 
-            return (
-              <div
-                className={
-                  "space-y-2 rounded-lg border p-3 text-[12px] " +
-                  (rejectedByAdmission
-                    ? "border-alert-border/60 bg-alert-subtle/20"
-                    : "border-ink-200 bg-surface-hover")
-                }
-              >
-                {/* 顶行：档位 + 简洁状态 + 右侧（管理员默认切「全站」/ 普通用户展开同类归类） */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-medium text-ink-900">
-                    <SlidersHorizontal size={13} className="text-accent" />
-                    <span>{t("档位")}</span>
-                    {rejectedByAdmission ? (
-                      <span className="rounded border border-alert-border/70 bg-alert-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-alert">
-                        {isHumanRejected ? t("🚫 人工误放拦截") : t("🤖 AI 自动拦截")}
-                      </span>
-                    ) : tr ? (
-                      <span
-                        className={
-                          "rounded px-1.5 py-0.5 text-[10.5px] font-medium " +
-                          (tr.source === "user_item" || tr.source === "user_pref"
-                            ? "bg-brand-subtle text-accent"
-                            : "bg-surface text-ink-500")
-                        }
-                        title={tr.matchedRule ? t("命中规则：{rule}", { rule: tr.matchedRule }) : undefined}
-                      >
-                        {tr.sourceLabel}
-                      </span>
-                    ) : null}
-                    {!rejectedByAdmission && tr?.crowdSummary && tr.crowdSummary.votes >= 2 && (
-                      <span className="font-mono text-[10.5px] text-ink-400">
-                        {tr.crowdSummary.votes}人投过
-                      </span>
-                    )}
-                  </div>
-
-                  {!rejectedByAdmission && (
-                    <div className="flex items-center gap-2">
-                      {!siteMode && onSaveTierPref && (
+                  {item.content && item.content !== item.summary && (
+                    <div className="overflow-hidden rounded-xl border border-ink-200/90 bg-surface-hover/50">
+                      <div className="flex items-center justify-between gap-2 border-b border-ink-200/70 bg-surface-muted/50 px-3.5 py-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-600">
+                          <FileText size={12} className="text-ink-400" aria-hidden="true" />
+                          {t("正文快照（原帖被删也能留档）")}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (!prefOpen && effTier) setPrefTier(effTier);
-                            setPrefOpen((v) => !v);
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(item.content ?? "");
+                              setContentCopied(true);
+                              window.setTimeout(() => setContentCopied(false), 1600);
+                            } catch {
+                              /* ignore */
+                            }
                           }}
-                          className="text-[11px] text-ink-500 hover:text-accent hover:underline"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-ink-200 bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-700 transition-colors hover:bg-ink-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                         >
-                          {prefOpen ? t("收起") : t("同类自动归类 ▾")}
+                          {contentCopied ? <Check size={11} className="text-deal" aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+                          {contentCopied ? t("已复制") : t("复制正文")}
                         </button>
-                      )}
-                      {onAdminTierSet && onUserTierSet && (
-                        <div
-                          className="inline-flex rounded-md border border-ink-200 bg-surface p-0.5 text-[11px]"
-                          title={t("「全站」修改全站默认值（不覆盖用户已选）；「仅自己」只改你自己的分类")}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTierTargetScope("site");
-                              setPrefOpen(false);
-                            }}
-                            className={
-                              "rounded px-1.5 py-0.5 font-medium transition-colors " +
-                              (siteMode ? "bg-code-subtle text-code" : "text-ink-500 hover:text-ink-800")
-                            }
-                          >
-                            {t("全站")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setTierTargetScope("mine")}
-                            className={
-                              "rounded px-1.5 py-0.5 font-medium transition-colors " +
-                              (!siteMode ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-800")
-                            }
-                          >
-                            {t("仅自己")}
-                          </button>
-                        </div>
-                      )}
+                      </div>
+                      <p className="max-h-[260px] overflow-auto px-3.5 py-3 text-[13px] leading-[1.7] whitespace-pre-wrap text-ink-800 [text-wrap:pretty]">
+                        <RichDealText text={item.content} />
+                      </p>
+                    </div>
+                  )}
+
+                  {codes.length > 0 && (
+                    <div className="rounded-xl border border-code-border bg-code-subtle/60 p-3.5">
+                      <div className="mb-2 text-[11.5px] font-semibold text-code">{t("提取到的兑换码（点击复制）")}</div>
+                      <div className="flex flex-wrap gap-2">
+                        {codes.map((code) => (
+                          <CodeChip key={code} code={code} onCopy={onCopyCode} />
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
-
-                {rejectedByAdmission && !isAdminControls ? (
-                  <p className="text-[11.5px] text-ink-500">
-                    {t("该条目未通过全站质检。")}
-                  </p>
-                ) : (
-                  <>
-                    {/* 唯一一排档位按钮（管理员在全站模式下额外展示「误放拦截」） */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {tierOpts.map((opt) => {
-                        const active = !rejectedByAdmission && activeTier === opt.key;
-                        return (
-                          <button
-                            key={opt.key}
-                            type="button"
-                            disabled={
-                              tierBusy ||
-                              (rejectedByAdmission
-                                ? !onAiFeedback
-                                : (!siteMode && !onUserTierSet) || (siteMode && !onAdminTierSet))
-                            }
-                            onClick={async () => {
-                              setTierBusy(true);
-                              try {
-                                if (rejectedByAdmission && onAiFeedback) {
-                                  await onAiFeedback({
-                                    itemId: item.id,
-                                    action: "override_keep",
-                                    tier: opt.key,
-                                    reason: fbReason.trim() || undefined,
-                                  });
-                                  setFbReason("");
-                                } else if (siteMode && onAdminTierSet) {
-                                  await onAdminTierSet(item.id, opt.key);
-                                } else if (onUserTierSet) {
-                                  setPrefTier(opt.key);
-                                  await onUserTierSet(item.id, opt.key);
-                                }
-                              } finally {
-                                setTierBusy(false);
-                              }
-                            }}
-                            title={rejectedByAdmission ? t("点击直接误杀放行并归入「{tier}」", { tier: opt.label }) : undefined}
-                            className={
-                              "inline-flex items-center whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-50 " +
-                              (active
-                                ? siteMode
-                                  ? "border-code-border bg-code-subtle text-code"
-                                  : "border-brand-border bg-accent-solid text-on-solid"
-                                : "bg-surface " + opt.cls)
-                            }
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-
-                      {canIntercept && (
-                        <>
-                          <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-ink-200" />
-                          <button
-                            type="button"
-                            disabled={tierBusy || rejectedByAdmission}
-                            onClick={async () => {
-                              if (!onAiFeedback || rejectedByAdmission) return;
-                              setTierBusy(true);
-                              try {
-                                await onAiFeedback({
-                                  itemId: item.id,
-                                  action: "override_reject",
-                                  reason: fbReason.trim() || undefined,
-                                });
-                                setFbReason("");
-                              } finally {
-                                setTierBusy(false);
-                              }
-                            }}
-                            title={
-                              rejectedByAdmission
-                                ? t("当前已拦截；点击左侧任意档位可直接放行")
-                                : t("仅管理员：全站拦截此误放条目并教给 AI，移入「已拦截」Tab")
-                            }
-                            className={
-                              "inline-flex items-center whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors " +
-                              (rejectedByAdmission
-                                ? "border-alert bg-alert-solid text-on-solid"
-                                : "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle disabled:opacity-50")
-                            }
-                          >
-                            {rejectedByAdmission ? t("🚫 已拦截") : t("🚫 误放拦截")}
-                          </button>
-                        </>
-                      )}
-
-                      {!rejectedByAdmission && !siteMode && tr?.userOverrideTier && onUserTierClear && (
-                        <button
-                          type="button"
-                          disabled={tierBusy}
-                          onClick={async () => {
-                            setTierBusy(true);
-                            try {
-                              await onUserTierClear(item.id);
-                            } finally {
-                              setTierBusy(false);
-                            }
-                          }}
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-ink-100 hover:text-ink-800"
-                          title={t("撤销你的手动选择，恢复跟随默认")}
-                        >
-                          <RotateCcw size={11} />
-                          {t("恢复默认")}
-                        </button>
-                      )}
-                      {!rejectedByAdmission && siteMode && tr?.adminOverrideTier && onAdminTierClear && (
-                        <button
-                          type="button"
-                          disabled={tierBusy}
-                          onClick={async () => {
-                            setTierBusy(true);
-                            try {
-                              await onAdminTierClear(item.id);
-                            } finally {
-                              setTierBusy(false);
-                            }
-                          }}
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[11px] text-ink-500 hover:bg-ink-100 hover:text-ink-800"
-                        >
-                          <RotateCcw size={11} />
-                          {t("撤销全站定调")}
-                        </button>
-                      )}
-                    </div>
-
-                    {/* 已拦截态：直接展示拦截依据与一键放行指引 */}
-                    {rejectedByAdmission && (
-                      <div className="space-y-1 text-[11.5px] text-ink-600">
-                        <div>
-                          <span className="font-medium text-alert">
-                            {isHumanRejected ? t("拦截理由：") : t("AI 拦截原因：")}
-                          </span>
-                          <span>
-                            {(isHumanRejected ? item.ai?.humanReason : item.ai?.reason) ||
-                              item.ai?.reason ||
-                              t("判定为低质 / 非目标福利")}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-500">
-                          {item.ai?.model && <span className="font-mono">{item.ai.model}</span>}
-                          {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
-                            <span>
-                              {t("拦截时间：")}
-                              <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
-                            </span>
-                          )}
-                          <span>· {t("点击上方任意档位即可直接放行并教给 AI")}</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* 仅在需要提示时才展示这一行（默认态不占空间） */}
-                    {hintText && (
-                      <div className="text-[11px] text-ink-500">{hintText}</div>
-                    )}
-
-                    {/* 按需展开：把同类商品存为自动归类规则 */}
-                    {!rejectedByAdmission && !siteMode && prefOpen && onSaveTierPref && (
-                      <div className="space-y-2 rounded-md border border-ink-200 bg-surface p-2.5 text-[11.5px]">
-                        <div className="flex flex-wrap items-center justify-between gap-1">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <span className="text-ink-500">{t("同类条件：")}</span>
-                            {item.product_key && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPrefType("product_key");
-                                  setPrefValue(item.product_key!);
-                                }}
-                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
-                              >
-                                {t("同款商品")}
-                              </button>
-                            )}
-                            {firstPlatform && firstPlatform !== "other" && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPrefType("platform");
-                                  setPrefValue(firstPlatform);
-                                }}
-                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
-                              >
-                                {formatDealPlatformLabels(firstPlatform)[0] ?? firstPlatform}
-                              </button>
-                            )}
-                            {item.deal_channel && item.deal_channel !== "other" && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPrefType("channel");
-                                  setPrefValue(item.deal_channel!);
-                                }}
-                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
-                              >
-                                {formatDealChannelLabel(item.deal_channel) ?? item.deal_channel}
-                              </button>
-                            )}
-                            {kwCandidates.map((kw) => (
-                              <button
-                                key={kw}
-                                type="button"
-                                onClick={() => {
-                                  setPrefType("keyword");
-                                  setPrefValue(kw);
-                                }}
-                                className="rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
-                              >
-                                {kw}
-                              </button>
-                            ))}
-                          </div>
-                          {onOpenTierPreferences && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClose();
-                                onOpenTierPreferences();
-                              }}
-                              className="text-[11px] text-accent hover:underline"
-                            >
-                              {t("管理全部 →")}
-                            </button>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-12 gap-1.5">
-                          <input
-                            value={prefValue}
-                            onChange={(e) => setPrefValue(e.target.value)}
-                            placeholder={t("关键词，如：大闸蟹、猫粮")}
-                            className="col-span-6 h-7 rounded border border-ink-200 bg-surface px-2 text-[11.5px] text-ink-900 outline-none focus:border-accent"
-                          />
-                          <select
-                            value={prefTier}
-                            onChange={(e) => setPrefTier(e.target.value as DealTier)}
-                            className="col-span-3 h-7 rounded border border-ink-200 bg-surface px-1.5 text-[11px] text-ink-900"
-                          >
-                            <option value="urgent">🚨 神车</option>
-                            <option value="high">🔥 高价</option>
-                            <option value="daily">💙 日常</option>
-                          </select>
-                          <button
-                            type="button"
-                            disabled={tierBusy || !prefValue.trim()}
-                            onClick={async () => {
-                              setTierBusy(true);
-                              try {
-                                await onSaveTierPref({
-                                  matchType: prefType,
-                                  matchValue: prefValue.trim(),
-                                  targetTier: prefTier,
-                                });
-                                setPrefOpen(false);
-                              } finally {
-                                setTierBusy(false);
-                              }
-                            }}
-                            className="col-span-3 h-7 rounded bg-solid text-[11px] font-medium text-on-solid hover:opacity-90 disabled:opacity-40"
-                          >
-                            {t("保存")}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </>
+              )}
+            </>
+          ) : (
+            <>
+              <CoverImage src={item.image_url} className="aspect-[16/9] w-full rounded-lg border border-ink-100" />
+              <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                <KindBadge kind={item.kind} category={item.category} />
+                {item.category && (
+                  <span className="rounded bg-brand-subtle px-2 py-0.5 font-medium text-accent">
+                    {t(categoryLabelForKind(item.category, item.kind))}
+                  </span>
+                )}
+                {item.kind !== "news" && item.kind !== "info" && <PriceBadge item={item} />}
+                {item.kind !== "news" && item.kind !== "info" && <ObtainBadge obtain={item.obtain} />}
+                <span className="rounded bg-ink-100 px-2 py-0.5 font-mono text-ink-700">
+                  {t("评分")} {Math.round(item.score)}
+                </span>
+                {exp && (
+                  <span className={"inline-flex items-center gap-1 " + (exp.urgent ? "font-medium text-code" : "text-ink-500")}>
+                    <Clock3 size={11} /> {exp.text}
+                  </span>
                 )}
               </div>
-            );
-          })()}
+
+              <h2 className="text-[17px] leading-snug font-semibold text-ink-950">{item.title}</h2>
+              {aiVerdictBanner}
+            </>
+          )}
+
+          <div className={isOffline ? "space-y-3.5 border-t border-ink-200/70 pt-4 empty:hidden" : "space-y-4 empty:hidden"}>
 
           {/* M1 · 管理员全站内容质检与 AI 纠偏（附理由纠偏、AI 确认与频道分类锁定，仅管理员可见） */}
           {(onAiFeedback || onClassificationSave) && !loading && !error && (
@@ -1778,7 +1782,7 @@ export function ItemDetailDrawer({
             </div>
           )}
 
-          {codes.length > 0 && (
+          {!isOffline && codes.length > 0 && (
             <div className="rounded-lg border border-code-border bg-code-subtle/70 p-3.5">
               <div className="mb-2 text-[12px] font-medium text-code">{t("提取到的兑换码（点击复制）")}</div>
               <div className="flex flex-wrap gap-2">
@@ -1919,111 +1923,618 @@ export function ItemDetailDrawer({
               )}
             </div>
           )}
+          </div>
 
-          {item.summary && (
-            <div>
-              <div className="mb-1 text-[12px] font-medium text-ink-500">{t("摘要")}</div>
-              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">{item.summary}</p>
-            </div>
-          )}
+          {!isOffline && (
+            <>
+              {item.summary && (
+                <div>
+                  <div className="mb-1 text-[12px] font-medium text-ink-500">{t("摘要")}</div>
+                  <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">{item.summary}</p>
+                </div>
+              )}
 
-          {item.content && item.content !== item.summary && (
-            <div className="rounded-lg border border-ink-200 bg-surface-hover p-3.5">
-              <div className="mb-1.5 text-[12px] font-medium text-ink-500">{t("正文快照（原帖被删也能留档）")}</div>
-              <p className="max-h-[260px] overflow-auto text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">
-                {item.content}
-              </p>
-            </div>
-          )}
+              {item.content && item.content !== item.summary && (
+                <div className="rounded-lg border border-ink-200 bg-surface-hover p-3.5">
+                  <div className="mb-1.5 text-[12px] font-medium text-ink-500">{t("正文快照（原帖被删也能留档）")}</div>
+                  <p className="max-h-[260px] overflow-auto text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">
+                    {item.content}
+                  </p>
+                </div>
+              )}
 
-          <dl className="grid grid-cols-2 gap-3 rounded-lg border border-ink-200 bg-surface-hover p-3.5 text-[12px]">
-            <div>
-              <dt className="text-ink-500">{t("发布时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">
-                {item.published_at ? item.published_at.replace("T", " ").slice(0, 19) : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("截止时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">
-                {item.expires_at ? item.expires_at.replace("T", " ").slice(0, 19) : "—"}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("收录时间")}</dt>
-              <dd className="mt-0.5 font-mono text-ink-900">{item.first_seen_at.replace("T", " ").slice(0, 19)}</dd>
-            </div>
-            <div>
-              <dt className="text-ink-500">{t("来源 ID")}</dt>
-              <dd className="mt-0.5 truncate font-mono text-ink-700">{item.source_id}</dd>
-            </div>
-          </dl>
+              <dl className="grid grid-cols-2 gap-3 rounded-lg border border-ink-200 bg-surface-hover p-3.5 text-[12px]">
+                <div>
+                  <dt className="text-ink-500">{t("发布时间")}</dt>
+                  <dd className="mt-0.5 font-mono text-ink-900">
+                    {item.published_at ? item.published_at.replace("T", " ").slice(0, 19) : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-ink-500">{t("截止时间")}</dt>
+                  <dd className="mt-0.5 font-mono text-ink-900">
+                    {item.expires_at ? item.expires_at.replace("T", " ").slice(0, 19) : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-ink-500">{t("收录时间")}</dt>
+                  <dd className="mt-0.5 font-mono text-ink-900">{item.first_seen_at.replace("T", " ").slice(0, 19)}</dd>
+                </div>
+                <div>
+                  <dt className="text-ink-500">{t("来源 ID")}</dt>
+                  <dd className="mt-0.5 truncate font-mono text-ink-700">{item.source_id}</dd>
+                </div>
+              </dl>
 
-          {item.tags.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {item.tags.map((tag) => (
-                <span key={tag} className="rounded-md bg-ink-100 px-2 py-0.5 font-mono text-[11px] text-ink-600">
-                  #{tag}
-                </span>
-              ))}
-            </div>
+              {item.tags.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {item.tags.map((tag) => (
+                    <span key={tag} className="rounded-md bg-ink-100 px-2 py-0.5 font-mono text-[11px] text-ink-600">
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
 
-        {/* 底部动作栏 */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-ink-100 bg-surface-hover px-4 py-3 sm:px-5 sm:py-3.5">
-          <a
-            href={item.url}
-            target="_blank"
-            rel="noreferrer noopener"
-            onClick={() => {
-              if (!item.read) onPatch(item.id, { read: true });
-            }}
-            className="inline-flex min-w-full flex-1 items-center justify-center gap-1.5 rounded-lg bg-solid px-4 py-2.5 text-[13px] font-medium text-on-solid transition-colors hover:bg-solid-hover sm:min-w-0 sm:py-2"
-          >
-            {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
-          </a>
-          <button
-            type="button"
-            onClick={() => onPatch(item.id, { starred: !item.starred })}
+        {/* 底部统一决策与操作吸底区（仅实物福利：统一容器 + 分段档位条 + 主次分明动作行） */}
+        {isOffline ? (
+          <div
             className={
-              "inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border px-3 py-2.5 text-[13px] transition-colors sm:grow-0 sm:basis-auto sm:py-2 " +
-              (item.starred
-                ? "border-code-border bg-code-subtle text-code"
-                : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+              "shrink-0 border-t px-4 py-3 backdrop-blur-md sm:px-5 " +
+              (item.ai?.keep === false || item.kind === "noise"
+                ? "border-alert-border/60 bg-alert-subtle/25"
+                : "border-ink-200/80 bg-surface/95 shadow-[0_-4px_16px_rgba(17,19,24,0.04)]")
             }
           >
-            <Star size={14} fill={item.starred ? "currentColor" : "none"} /> {item.starred ? t("已收藏") : t("收藏")}
-          </button>
-          <button
-            type="button"
-            onClick={() => onPatch(item.id, { read: !item.read })}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
-          >
-            <Eye size={14} /> {item.read ? t("标未读") : t("标已读")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onQuickBlock(item);
-            }}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2.5 text-[13px] text-alert hover:bg-alert-subtle/80 sm:grow-0 sm:basis-auto sm:py-2"
-          >
-            <ShieldAlert size={14} /> {t("屏蔽")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onPatch(item.id, { status: "ignored" });
-              onClose();
-            }}
-            className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
-            title={t("单纯不想看，不进屏蔽词")}
-          >
-            <EyeOff size={14} /> {t("关闭")}
-          </button>
-        </div>
+            {!loading && !error && (onUserTierSet || onAdminTierSet) && (() => {
+              const tr = item.tierResolution;
+              const rejectedByAdmission = item.ai?.keep === false || item.kind === "noise";
+              const isHumanRejected = rejectedByAdmission && item.ai?.humanAction === "override_reject";
+              const effTier = tr?.effectiveTier ?? item.deal_tier ?? item.ai?.tier ?? null;
+              const isAdminControls = Boolean(onAdminTierSet);
+              const siteMode = Boolean(onAdminTierSet && (rejectedByAdmission || tierTargetScope === "site" || !onUserTierSet));
+              const activeTier = rejectedByAdmission
+                ? null
+                : siteMode
+                  ? (tr?.adminOverrideTier ?? tr?.defaultTier ?? effTier)
+                  : effTier;
+              const canIntercept = Boolean(isAdminControls && onAiFeedback && (siteMode || rejectedByAdmission));
+              const tierOpts = [
+                {
+                  key: "urgent" as const,
+                  label: t("紧急神车"),
+                  Icon: Zap,
+                  activeCls: "bg-alert-solid text-on-solid shadow-xs",
+                  idleCls: "text-ink-600 hover:bg-surface/80 hover:text-alert",
+                },
+                {
+                  key: "high" as const,
+                  label: t("高价值"),
+                  Icon: Flame,
+                  activeCls: "bg-accent-solid text-on-solid shadow-xs",
+                  idleCls: "text-ink-600 hover:bg-surface/80 hover:text-deal",
+                },
+                {
+                  key: "daily" as const,
+                  label: t("日常羊毛"),
+                  Icon: Heart,
+                  activeCls: "bg-surface text-ink-950 shadow-xs ring-1 ring-ink-200/80",
+                  idleCls: "text-ink-600 hover:bg-surface/80 hover:text-ink-900",
+                },
+              ] as const;
+              const firstPlatform = (item.deal_platform ?? "").split(",")[0]?.trim();
+              const kwCandidates = extractBlockCandidates(item.title).slice(0, 4);
+              const hintText = rejectedByAdmission
+                ? ""
+                : siteMode
+                  ? t("正在修改全站默认，不会覆盖用户已选")
+                  : tr?.divergedFromDefault && tr.defaultTier
+                    ? t("默认是「{def}」，当前按你的选择显示", {
+                        def: DEAL_TIER_META[tr.defaultTier].shortLabel,
+                      })
+                    : tr?.matchedRule
+                      ? t("已自动套用规则：{rule}", { rule: tr.matchedRule })
+                      : "";
+              const statusTip = [
+                tr?.sourceLabel,
+                hintText,
+                !rejectedByAdmission && tr?.crowdSummary && tr.crowdSummary.votes >= 2
+                  ? `${tr.crowdSummary.votes}人投过`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+
+              return (
+                <div className="mb-2.5 space-y-2 border-b border-ink-200/60 pb-2.5 text-[12px]">
+                  {/* 按需向上展开：拦截依据或同类自动归类规则，不位移下方按钮 */}
+                  {rejectedByAdmission && isAdminControls && (
+                    <div className="space-y-1 rounded-xl border border-alert-border/40 bg-surface/90 px-3 py-2 text-[11px] text-ink-600">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 font-semibold text-alert">
+                          <Ban size={11} aria-hidden="true" />
+                          {isHumanRejected ? t("人工误放拦截：") : t("AI 自动拦截：")}
+                        </span>
+                        <span>
+                          {(isHumanRejected ? item.ai?.humanReason : item.ai?.reason) ||
+                            item.ai?.reason ||
+                            t("判定为低质 / 非目标福利")}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-ink-500">
+                        {item.ai?.model && <span className="font-mono">{item.ai.model}</span>}
+                        {(item.ai?.humanReviewedAt || item.ai_reviewed_at) && (
+                          <span>
+                            {t("拦截时间：")}
+                            <RelativeTime iso={(item.ai?.humanReviewedAt ?? item.ai_reviewed_at)!} />
+                          </span>
+                        )}
+                        <span>· {t("点击下方任意档位即可直接放行并教给 AI")}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {!rejectedByAdmission && !siteMode && prefOpen && onSaveTierPref && (
+                    <div className="space-y-2 rounded-lg border border-ink-200 bg-surface p-2.5 text-[11.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-ink-500">{t("同类条件：")}</span>
+                          {item.product_key && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPrefType("product_key");
+                                setPrefValue(item.product_key!);
+                              }}
+                              className="cursor-pointer rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                            >
+                              {t("同款商品")}
+                            </button>
+                          )}
+                          {firstPlatform && firstPlatform !== "other" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPrefType("platform");
+                                setPrefValue(firstPlatform);
+                              }}
+                              className="cursor-pointer rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                            >
+                              {formatDealPlatformLabels(firstPlatform)[0] ?? firstPlatform}
+                            </button>
+                          )}
+                          {item.deal_channel && item.deal_channel !== "other" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPrefType("channel");
+                                setPrefValue(item.deal_channel!);
+                              }}
+                              className="cursor-pointer rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                            >
+                              {formatDealChannelLabel(item.deal_channel) ?? item.deal_channel}
+                            </button>
+                          )}
+                          {kwCandidates.map((kw) => (
+                            <button
+                              key={kw}
+                              type="button"
+                              onClick={() => {
+                                setPrefType("keyword");
+                                setPrefValue(kw);
+                              }}
+                              className="cursor-pointer rounded border border-ink-200 px-1.5 py-0.5 text-[10.5px] hover:bg-surface-hover"
+                            >
+                              {kw}
+                            </button>
+                          ))}
+                        </div>
+                        {onOpenTierPreferences && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenTierPreferences();
+                            }}
+                            className="cursor-pointer text-[11px] text-accent hover:underline"
+                          >
+                            {t("管理全部 →")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-12 gap-1.5">
+                        <input
+                          value={prefValue}
+                          onChange={(e) => setPrefValue(e.target.value)}
+                          placeholder={t("关键词，如：大闸蟹、猫粮")}
+                          className="col-span-6 h-7 rounded border border-ink-200 bg-surface px-2 text-[11.5px] text-ink-900 outline-none focus:border-accent"
+                        />
+                        <select
+                          value={prefTier}
+                          onChange={(e) => setPrefTier(e.target.value as DealTier)}
+                          className="col-span-3 h-7 rounded border border-ink-200 bg-surface px-1.5 text-[11px] text-ink-900"
+                        >
+                          <option value="urgent">紧急神车</option>
+                          <option value="high">高价值</option>
+                          <option value="daily">日常羊毛</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={tierBusy || !prefValue.trim()}
+                          onClick={async () => {
+                            setTierBusy(true);
+                            try {
+                              await onSaveTierPref({
+                                matchType: prefType,
+                                matchValue: prefValue.trim(),
+                                targetTier: prefTier,
+                              });
+                              setPrefOpen(false);
+                            } finally {
+                              setTierBusy(false);
+                            }
+                          }}
+                          className="col-span-3 h-7 cursor-pointer rounded bg-solid text-[11px] font-medium text-on-solid hover:opacity-90 disabled:opacity-40"
+                        >
+                          {t("保存")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {rejectedByAdmission && !isAdminControls ? (
+                    <p className="text-[11.5px] text-ink-500">
+                      {t("该条目未通过全站质检。")}
+                    </p>
+                  ) : (
+                    <>
+                    {/* 一体化单行：左侧统一分段档位控制器 + 误放拦截；右侧归类与作用域切换 */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <div
+                          role="group"
+                          aria-label={t("档位")}
+                          title={statusTip || undefined}
+                          className="inline-flex h-8 items-center rounded-xl border border-ink-200/90 bg-surface-muted/80 p-0.5"
+                        >
+                          {tierOpts.map((opt) => {
+                            const active = !rejectedByAdmission && activeTier === opt.key;
+                            const TierIcon = opt.Icon;
+                            return (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={
+                                  tierBusy ||
+                                  (rejectedByAdmission
+                                    ? !onAiFeedback
+                                    : (!siteMode && !onUserTierSet) || (siteMode && !onAdminTierSet))
+                                }
+                                onClick={async () => {
+                                  setTierBusy(true);
+                                  try {
+                                    if (rejectedByAdmission && onAiFeedback) {
+                                      await onAiFeedback({
+                                        itemId: item.id,
+                                        action: "override_keep",
+                                        tier: opt.key,
+                                        reason: fbReason.trim() || undefined,
+                                      });
+                                      setFbReason("");
+                                    } else if (siteMode && onAdminTierSet) {
+                                      await onAdminTierSet(item.id, opt.key);
+                                    } else if (onUserTierSet) {
+                                      setPrefTier(opt.key);
+                                      await onUserTierSet(item.id, opt.key);
+                                    }
+                                  } finally {
+                                    setTierBusy(false);
+                                  }
+                                }}
+                                title={rejectedByAdmission ? t("点击直接误杀放行并归入「{tier}」", { tier: opt.label }) : statusTip || opt.label}
+                                className={
+                                  "inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[9px] px-2.5 text-[11.5px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-50 " +
+                                  (active
+                                    ? siteMode
+                                      ? "bg-code-subtle text-code shadow-xs ring-1 ring-code-border"
+                                      : opt.activeCls
+                                    : opt.idleCls)
+                                }
+                              >
+                                <TierIcon size={12} aria-hidden="true" />
+                                <span>{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {canIntercept && (
+                          <button
+                            type="button"
+                            disabled={tierBusy || rejectedByAdmission}
+                            onClick={async () => {
+                              if (!onAiFeedback || rejectedByAdmission) return;
+                              setTierBusy(true);
+                              try {
+                                await onAiFeedback({
+                                  itemId: item.id,
+                                  action: "override_reject",
+                                  reason: fbReason.trim() || undefined,
+                                });
+                                setFbReason("");
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            title={
+                              rejectedByAdmission
+                                ? t("当前已拦截；点击左侧任意档位可直接放行")
+                                : t("仅管理员：全站拦截此误放条目并教给 AI，移入「已拦截」Tab")
+                            }
+                            aria-label={rejectedByAdmission ? t("已拦截") : t("误放拦截")}
+                            className={
+                              "inline-flex h-8 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent " +
+                              (rejectedByAdmission
+                                ? "border-alert bg-alert-solid text-on-solid"
+                                : "border-alert-border/80 bg-surface text-alert hover:bg-alert-subtle disabled:cursor-not-allowed disabled:opacity-50")
+                            }
+                          >
+                            <Ban size={12} aria-hidden="true" />
+                            <span>{rejectedByAdmission ? t("已拦截") : t("拦截")}</span>
+                          </button>
+                        )}
+
+                        {!rejectedByAdmission && !siteMode && tr?.userOverrideTier && onUserTierClear && (
+                          <button
+                            type="button"
+                            disabled={tierBusy}
+                            onClick={async () => {
+                              setTierBusy(true);
+                              try {
+                                await onUserTierClear(item.id);
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl border border-ink-200 bg-surface text-ink-500 transition-colors hover:bg-ink-100 hover:text-ink-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                            title={t("撤销你的手动选择，恢复跟随默认")}
+                            aria-label={t("恢复默认")}
+                          >
+                            <RotateCcw size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                        {!rejectedByAdmission && siteMode && tr?.adminOverrideTier && onAdminTierClear && (
+                          <button
+                            type="button"
+                            disabled={tierBusy}
+                            onClick={async () => {
+                              setTierBusy(true);
+                              try {
+                                await onAdminTierClear(item.id);
+                              } finally {
+                                setTierBusy(false);
+                              }
+                            }}
+                            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl border border-ink-200 bg-surface text-ink-500 transition-colors hover:bg-ink-100 hover:text-ink-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                            title={t("撤销全站定调")}
+                            aria-label={t("撤销全站定调")}
+                          >
+                            <RotateCcw size={12} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+
+                      {!rejectedByAdmission &&
+                        !(canIntercept && onAdminTierSet && onUserTierSet) &&
+                        !(siteMode ? tr?.adminOverrideTier : tr?.userOverrideTier) && (
+                        <div
+                          className="hidden min-w-0 flex-1 items-center justify-center px-1 sm:flex"
+                          title={t("点击左侧档位可立即校准你的推送优先级；多用户持续点选与收藏还会汇入群体趋势，让智能分级越用越准")}
+                        >
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-surface-muted/70 px-2 py-0.5 text-[11px] text-ink-500">
+                            <Sparkles size={11} className="shrink-0 text-accent" aria-hidden="true" />
+                            <span>{t("点选 · 越用越准")}</span>
+                          </span>
+                        </div>
+                      )}
+
+                      {!rejectedByAdmission && (
+                        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                          {!siteMode && onSaveTierPref && (
+                            <button
+                              type="button"
+                              aria-expanded={prefOpen}
+                              onClick={() => {
+                                if (!prefOpen && effTier) setPrefTier(effTier);
+                                setPrefOpen((v) => !v);
+                              }}
+                              className={
+                                "inline-flex h-8 cursor-pointer items-center gap-1 rounded-xl border px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent " +
+                                (prefOpen
+                                  ? "border-brand-border bg-brand-subtle text-accent"
+                                  : "border-ink-200 bg-surface text-ink-600 hover:bg-ink-100 hover:text-ink-900")
+                              }
+                              title={t("将同类商品存为自动归类规则")}
+                            >
+                              <SlidersHorizontal size={11.5} aria-hidden="true" />
+                              <span>{prefOpen ? t("收起") : t("同类归类")}</span>
+                            </button>
+                          )}
+                          {onAdminTierSet && onUserTierSet && (
+                            <div
+                              className="inline-flex h-8 items-center rounded-xl border border-ink-200 bg-surface-muted/80 p-0.5 text-[10.5px]"
+                              title={t("「全站」修改全站默认值（不覆盖用户已选）；「仅自己」只改你自己的分类")}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTierTargetScope("site");
+                                  setPrefOpen(false);
+                                }}
+                                className={
+                                  "h-7 cursor-pointer rounded-[9px] px-2 font-medium transition-colors " +
+                                  (siteMode ? "bg-code-subtle text-code" : "text-ink-500 hover:text-ink-800")
+                                }
+                              >
+                                {t("全站")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setTierTargetScope("mine")}
+                                className={
+                                  "h-7 cursor-pointer rounded-[9px] px-2 font-medium transition-colors " +
+                                  (!siteMode ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-800")
+                                }
+                              >
+                                {t("仅自己")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!rejectedByAdmission && canIntercept && onAdminTierSet && onUserTierSet && (
+                      <div
+                        className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-ink-500"
+                        title={t("点击左侧档位可立即校准你的推送优先级；多用户持续点选与收藏还会汇入群体趋势，让智能分级越用越准")}
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          <Sparkles size={11} className="shrink-0 text-accent" aria-hidden="true" />
+                          <span>{t("点选校准推送 · 越点越准（自动汇入趋势分析）")}</span>
+                        </span>
+                      </div>
+                    )}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 动作行：宽主按钮 + 统一高度次级操作组 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={() => {
+                  trackItemOpen(item.id);
+                  if (!item.read) onPatch(item.id, { read: true });
+                }}
+                className="inline-flex h-9 min-w-[160px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-solid px-4 text-[13px] font-semibold text-on-solid transition-colors hover:bg-solid-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2"
+              >
+                {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")}
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </a>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onPatch(item.id, { starred: !item.starred })}
+                  className={
+                    "inline-flex h-9 cursor-pointer items-center justify-center gap-1 rounded-xl border px-3 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent " +
+                    (item.starred
+                      ? "border-code-border bg-code-subtle text-code"
+                      : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+                  }
+                >
+                  <Star size={14} fill={item.starred ? "currentColor" : "none"} aria-hidden="true" />
+                  <span>{item.starred ? t("已收藏") : t("收藏")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPatch(item.id, { read: !item.read })}
+                  className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-ink-200 bg-surface text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  title={item.read ? t("标未读") : t("标已读")}
+                  aria-label={item.read ? t("标未读") : t("标已读")}
+                >
+                  <Eye size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onQuickBlock(item);
+                  }}
+                  className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-alert-border/80 bg-alert-subtle/70 text-alert transition-colors hover:bg-alert-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  title={t("加入关键词硬屏蔽")}
+                  aria-label={t("屏蔽")}
+                >
+                  <ShieldAlert size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onPatch(item.id, { status: "ignored" });
+                    onClose();
+                  }}
+                  className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-ink-200 bg-surface text-ink-600 transition-colors hover:bg-ink-100 hover:text-ink-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  title={t("不想看，从列表关闭（不进屏蔽词）")}
+                  aria-label={t("关闭")}
+                >
+                  <EyeOff size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 border-t border-ink-100 bg-surface-hover px-4 py-3 sm:px-5 sm:py-3.5">
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={() => {
+                trackItemOpen(item.id);
+                if (!item.read) onPatch(item.id, { read: true });
+              }}
+              className="inline-flex min-w-full flex-1 items-center justify-center gap-1.5 rounded-lg bg-solid px-4 py-2.5 text-[13px] font-medium text-on-solid transition-colors hover:bg-solid-hover sm:min-w-0 sm:py-2"
+            >
+              {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
+            </a>
+            <button
+              type="button"
+              onClick={() => onPatch(item.id, { starred: !item.starred })}
+              className={
+                "inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border px-3 py-2.5 text-[13px] transition-colors sm:grow-0 sm:basis-auto sm:py-2 " +
+                (item.starred
+                  ? "border-code-border bg-code-subtle text-code"
+                  : "border-ink-200 bg-surface text-ink-700 hover:bg-ink-100")
+              }
+            >
+              <Star size={14} fill={item.starred ? "currentColor" : "none"} /> {item.starred ? t("已收藏") : t("收藏")}
+            </button>
+            <button
+              type="button"
+              onClick={() => onPatch(item.id, { read: !item.read })}
+              className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
+            >
+              <Eye size={14} /> {item.read ? t("标未读") : t("标已读")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onQuickBlock(item);
+              }}
+              className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2.5 text-[13px] text-alert hover:bg-alert-subtle/80 sm:grow-0 sm:basis-auto sm:py-2"
+            >
+              <ShieldAlert size={14} /> {t("屏蔽")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onPatch(item.id, { status: "ignored" });
+                onClose();
+              }}
+              className="inline-flex grow basis-[calc(50%-0.25rem)] items-center justify-center gap-1 rounded-lg border border-ink-200 bg-surface px-3 py-2.5 text-[13px] text-ink-700 hover:bg-ink-100 sm:grow-0 sm:basis-auto sm:py-2"
+              title={t("单纯不想看，不进屏蔽词")}
+            >
+              <EyeOff size={14} /> {t("关闭")}
+            </button>
+          </div>
+        )}
       </aside>
     </div>
   );

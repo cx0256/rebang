@@ -14,6 +14,183 @@ import {
 } from "../shared/tier-engine.ts";
 
 const ADMIN_POLICY_KEY = "admin_tier_policy";
+const CROWD_DEBOUNCE_MS = 1200;
+
+export type BehaviorEventType = "open_url" | "star" | "ignore" | "block" | "tier_vote";
+
+export type CrowdTrendDigest = {
+  windowHours: number;
+  activeUsers: number;
+  totalEvents: number;
+  risingTopics: Array<{ term: string; score: number; users: number; stars: number; opens: number }>;
+  negativeSignals: Array<{ term: string; ratio: number; users: number; negatives: number; regionalIgnored: number }>;
+  regionalTrends: Array<{ region: string; label: string; hotScore: number; users: number }>;
+  summaryLines: string[];
+};
+
+const REGION_MATCHERS: ReadonlyArray<{ region: string; re: RegExp }> = [
+  { region: "东北", re: /东北|黑吉辽|黑龙江|哈尔滨|吉林|长春|辽宁|沈阳|大连/ },
+  { region: "京津冀", re: /京津冀/ },
+  { region: "北京", re: /北京/ },
+  { region: "天津", re: /天津/ },
+  { region: "江浙沪", re: /江浙沪(?:皖)?/ },
+  { region: "上海", re: /上海/ },
+  { region: "江苏", re: /江苏|南京|苏州|无锡|常州/ },
+  { region: "浙江", re: /浙江|杭州|宁波|温州/ },
+  { region: "广东", re: /广东|广州|深圳|佛山|东莞|珠三角|大湾区/ },
+  { region: "川渝", re: /川渝|四川|重庆|成都/ },
+  { region: "湖北", re: /湖北|武汉/ },
+  { region: "湖南", re: /湖南|长沙/ },
+  { region: "福建", re: /福建|福州|厦门/ },
+  { region: "山东", re: /山东|青岛|济南/ },
+  { region: "河南", re: /河南|郑州/ },
+  { region: "陕西", re: /陕西|西安/ },
+  { region: "安徽", re: /安徽|合肥/ },
+  { region: "港澳台", re: /香港|澳门|台湾|港澳|港服|台服/ },
+  { region: "海外", re: /美区|日区|欧区|韩服|海外/ },
+  { region: "限定地区", re: /仅限部分地区|指定地区|部分省份|部分城市|限地区|限区域|当地可用/ },
+];
+
+/** 从标题与摘要中提取地域限定标签（未命中则返回 null，表示全国通用）。 */
+export function extractDealRegion(text: string): string | null {
+  if (!text) return null;
+  for (const m of REGION_MATCHERS) {
+    if (m.re.test(text)) return m.region;
+  }
+  return null;
+}
+
+/** 归一化用户显式或会话传入的地域标识。 */
+export function normalizeUserRegion(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim().slice(0, 32);
+  if (!s) return null;
+  return extractDealRegion(s) ?? s;
+}
+
+/** 指数时间衰减权重（最低保留 0.15，避免历史共识彻底归零）。 */
+export function computeTimeDecay(iso: string | null | undefined, nowMs = Date.now(), halfLifeHours = 72): number {
+  if (!iso) return 0.5;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 0.5;
+  const ageHours = Math.max(0, (nowMs - ts) / 3_600_000);
+  const decay = Math.pow(0.5, ageHours / Math.max(1, halfLifeHours));
+  return Number(Math.max(0.15, Math.min(1, decay)).toFixed(3));
+}
+
+function resolveBaseUserWeight(trustLevel: number | null | undefined, disabled: number | null | undefined): number {
+  if (disabled === 1) return 0;
+  const tl = Number(trustLevel ?? 0);
+  if (tl >= 3) return 1.2;
+  if (tl === 2) return 1.0;
+  return 0.85;
+}
+
+function getUserCredibility(userId: number): number {
+  if (userId === 0) return 1.5;
+  if (userId < 0) return 0;
+  const row = get<{ trust_level: number; disabled: number }>(
+    "SELECT trust_level, disabled FROM users WHERE id = ?",
+    userId,
+  );
+  if (!row) return 0.85;
+  const base = resolveBaseUserWeight(row.trust_level, row.disabled);
+  if (base <= 0) return 0;
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const burst = get<{ n: number; distinct_tiers: number }>(
+    `SELECT COUNT(*) AS n, COUNT(DISTINCT tier) AS distinct_tiers
+       FROM user_tier_overrides
+      WHERE user_id = ? AND updated_at >= ?`,
+    userId,
+    since,
+  );
+  if ((burst?.n ?? 0) >= 25 && (burst?.distinct_tiers ?? 0) <= 1) return 0.35;
+  return base;
+}
+
+function loadUserCredibilityMap(): Map<number, number> {
+  const weights = new Map<number, number>([[0, 1.5]]);
+  const users = all<{ id: number; trust_level: number; disabled: number }>(
+    "SELECT id, trust_level, disabled FROM users",
+  );
+  for (const u of users) {
+    weights.set(u.id, resolveBaseUserWeight(u.trust_level, u.disabled));
+  }
+  const since = new Date(Date.now() - 86_400_000).toISOString();
+  const bursts = all<{ user_id: number; n: number; distinct_tiers: number }>(
+    `SELECT user_id, COUNT(*) AS n, COUNT(DISTINCT tier) AS distinct_tiers
+       FROM user_tier_overrides
+      WHERE updated_at >= ?
+      GROUP BY user_id
+      HAVING n >= 25 AND distinct_tiers <= 1`,
+    since,
+  );
+  for (const b of bursts) {
+    weights.set(b.user_id, 0.35);
+  }
+  return weights;
+}
+
+const pendingCrowdItems = new Set<number>();
+let pendingPrefTrends = false;
+let crowdFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function ensureCrowdFlushScheduled(): void {
+  if (crowdFlushTimer) return;
+  crowdFlushTimer = setTimeout(() => {
+    crowdFlushTimer = null;
+    try {
+      flushPendingCrowdRecomputes();
+    } catch {
+      // 忽略关闭数据库连接后的残留异步调度
+    }
+  }, CROWD_DEBOUNCE_MS);
+  crowdFlushTimer.unref?.();
+}
+
+/** 异步合并调度：用户调级后立即返回，后台去重防抖聚合群体共识，避免频繁写锁阻塞。 */
+export function scheduleCrowdRecomputeForItem(itemId: number): void {
+  if (!Number.isSafeInteger(itemId) || itemId < 1) return;
+  pendingCrowdItems.add(itemId);
+  ensureCrowdFlushScheduled();
+}
+
+export function scheduleCrowdPreferenceTrendsRecompute(): void {
+  pendingPrefTrends = true;
+  ensureCrowdFlushScheduled();
+}
+
+/** 立即冲刷队列中的群体共识重算任务（用于关停前落盘、测试验证与管理员手动触发）。 */
+export function flushPendingCrowdRecomputes(): { items: number; prefsUpdated: boolean } {
+  if (crowdFlushTimer) {
+    clearTimeout(crowdFlushTimer);
+    crowdFlushTimer = null;
+  }
+  const itemIds = [...pendingCrowdItems];
+  const runPrefs = pendingPrefTrends;
+  pendingCrowdItems.clear();
+  pendingPrefTrends = false;
+
+  if (!itemIds.length && !runPrefs) return { items: 0, prefsUpdated: false };
+  if (itemIds.length) {
+    tx(() => {
+      for (const id of itemIds) recomputeCrowdForItem(id);
+    });
+  }
+  if (runPrefs) {
+    recomputeCrowdPreferenceTrends();
+  }
+  return { items: itemIds.length, prefsUpdated: runPrefs };
+}
+
+export function resetPendingCrowdRecomputes(): void {
+  if (crowdFlushTimer) {
+    clearTimeout(crowdFlushTimer);
+    crowdFlushTimer = null;
+  }
+  pendingCrowdItems.clear();
+  pendingPrefTrends = false;
+}
 
 /** 规范化执行者 userId：公开站登录用户为正整数，自建站单人默认归属 owner(0)，公开站未登录访客为 null。 */
 export function resolveTierActorId(identity: {
@@ -145,13 +322,14 @@ export function setUserItemTier(
     cleanNote,
     now,
   );
-  recomputeCrowdForItem(itemId);
+  recordItemBehaviorEvent({ itemId, userId, eventType: "tier_vote", weight: tier === "daily" ? 0.8 : 1.2, at: now });
+  scheduleCrowdRecomputeForItem(itemId);
   return { ok: true, resolution: resolveSingleItemTier(itemId, userId) ?? undefined };
 }
 
 export function clearUserItemTier(userId: number, itemId: number): { ok: boolean; resolution?: TierResolution } {
   run("DELETE FROM user_tier_overrides WHERE user_id = ? AND item_id = ?", userId, itemId);
-  recomputeCrowdForItem(itemId);
+  scheduleCrowdRecomputeForItem(itemId);
   return { ok: true, resolution: resolveSingleItemTier(itemId, userId) ?? undefined };
 }
 
@@ -247,7 +425,7 @@ export function upsertUserTierPreference(
     now,
     now,
   );
-  recomputeCrowdPreferenceTrends();
+  scheduleCrowdPreferenceTrendsRecompute();
   const saved = listUserTierPreferences(userId).find(
     (p) => p.matchType === input.matchType && p.matchValue === val,
   );
@@ -262,13 +440,13 @@ export function toggleUserTierPreference(userId: number, id: number, enabled: bo
     id,
     userId,
   );
-  recomputeCrowdPreferenceTrends();
+  scheduleCrowdPreferenceTrendsRecompute();
   return Number(res.changes ?? 0) > 0;
 }
 
 export function deleteUserTierPreference(userId: number, id: number): boolean {
   const res = run("DELETE FROM user_tier_preferences WHERE id = ? AND user_id = ?", id, userId);
-  recomputeCrowdPreferenceTrends();
+  scheduleCrowdPreferenceTrendsRecompute();
   return Number(res.changes ?? 0) > 0;
 }
 
@@ -315,28 +493,138 @@ export function clearAdminItemTier(
   return { ok: true, resolution: resolveSingleItemTier(itemId, actorUserId) ?? undefined };
 }
 
+const BEHAVIOR_BASE_WEIGHTS: Record<BehaviorEventType, number> = {
+  open_url: 0.45,
+  star: 1.0,
+  ignore: 0.7,
+  block: 1.0,
+  tier_vote: 1.2,
+};
+
+/** 记录用户隐式/显式行为信号（按 item + user + eventType + 自然日去重），供异步统计与趋势提炼。 */
+export function recordItemBehaviorEvent(params: {
+  itemId: number;
+  userId: number;
+  eventType: BehaviorEventType;
+  region?: string | null;
+  weight?: number;
+  at?: string;
+}): { ok: boolean; recorded: boolean } {
+  if (!Number.isSafeInteger(params.itemId) || params.itemId < 1) return { ok: false, recorded: false };
+  const cred = getUserCredibility(params.userId);
+  if (cred <= 0) return { ok: true, recorded: false };
+  const exists = get<{ id: number }>("SELECT id FROM items WHERE id = ?", params.itemId);
+  if (!exists) return { ok: false, recorded: false };
+
+  const now = params.at ?? new Date().toISOString();
+  const dayBucket = now.slice(0, 10);
+  const base = BEHAVIOR_BASE_WEIGHTS[params.eventType] ?? 0.5;
+  const mult =
+    typeof params.weight === "number" && Number.isFinite(params.weight)
+      ? Math.min(Math.max(params.weight, 0.1), 2.0)
+      : 1.0;
+  const finalWeight = Number((base * mult * cred).toFixed(3));
+  const cleanRegion = normalizeUserRegion(params.region);
+
+  run(
+    `INSERT INTO item_behavior_events (item_id, user_id, event_type, region, weight, day_bucket, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(item_id, user_id, event_type, day_bucket) DO UPDATE SET
+       weight = MAX(item_behavior_events.weight, excluded.weight),
+       region = COALESCE(excluded.region, item_behavior_events.region),
+       created_at = excluded.created_at`,
+    params.itemId,
+    params.userId,
+    params.eventType,
+    cleanRegion,
+    finalWeight,
+    dayBucket,
+    now,
+  );
+  return { ok: true, recorded: true };
+}
+
+export function recordBatchItemBehaviorEvents(
+  userId: number,
+  itemIds: ReadonlyArray<number>,
+  eventType: BehaviorEventType,
+  region?: string | null,
+): number {
+  const uniqueIds = [...new Set(itemIds.filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 100);
+  if (!uniqueIds.length) return 0;
+  let recorded = 0;
+  tx(() => {
+    for (const id of uniqueIds) {
+      if (recordItemBehaviorEvent({ itemId: id, userId, eventType, region }).recorded) recorded += 1;
+    }
+  });
+  return recorded;
+}
+
+/** 新增屏蔽词时，顺带给近期命中的活跃条目记一次 block 负反馈，用于统计屏蔽趋势。 */
+export function recordBlockBehaviorByPattern(
+  userId: number,
+  pattern: string,
+  scope = "all",
+  region?: string | null,
+): number {
+  const kw = pattern.trim().toLowerCase();
+  if (!kw || kw.length < 2) return 0;
+  const since = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const candidates = all<{ id: number; source_id: string; title: string; summary: string | null }>(
+    `SELECT id, source_id, title, summary
+       FROM items
+      WHERE status = 'active' AND first_seen_at >= ?
+      ORDER BY first_seen_at DESC
+      LIMIT 200`,
+    since,
+  );
+  const matched: number[] = [];
+  for (const row of candidates) {
+    if (scope !== "all" && row.source_id !== scope) continue;
+    const text = `${row.title} ${row.summary ?? ""}`.toLowerCase();
+    if (text.includes(kw)) {
+      matched.push(row.id);
+      if (matched.length >= 25) break;
+    }
+  }
+  return recordBatchItemBehaviorEvents(userId, matched, "block", region);
+}
+
 /* ------------------------------------------------------------------ *
- * P4: 大数据 / 群体共识聚合引擎（匿名汇总多用户调级与偏好）
+ * P4: 大数据 / 群体共识聚合引擎（时间衰减 + 用户可信度 + 地域隔离）
  * ------------------------------------------------------------------ */
 
-function aggregateVotes(counts: Partial<Record<DealTier, number>>): {
+function roundScore(v: number): number {
+  return Number(v.toFixed(2));
+}
+
+function aggregateVotes(
+  counts: Partial<Record<DealTier, number>>,
+  distinctCount?: number,
+): {
   tier: DealTier;
   votes: number;
   confidence: number;
+  roundedDist: Partial<Record<DealTier, number>>;
 } | null {
   const entries = (["urgent", "high", "daily"] as DealTier[])
     .map((tier) => ({ tier, n: Number(counts[tier] ?? 0) }))
     .filter((x) => x.n > 0);
   if (!entries.length) return null;
-  const total = entries.reduce((sum, x) => sum + x.n, 0);
-  // 同票时取偏保守/稳定档（high > daily > urgent），避免少数票抖动导致误发紧急神车
+  const totalWeight = entries.reduce((sum, x) => sum + x.n, 0);
+  if (totalWeight <= 0) return null;
+  // 同票权重时取偏保守/稳定档（high > daily > urgent），避免少数票抖动导致误发紧急神车
   const tieBreak: Record<DealTier, number> = { high: 3, daily: 2, urgent: 1 };
   entries.sort((a, b) => b.n - a.n || tieBreak[b.tier] - tieBreak[a.tier]);
   const winner = entries[0]!;
+  const roundedDist: Partial<Record<DealTier, number>> = {};
+  for (const e of entries) roundedDist[e.tier] = roundScore(e.n);
   return {
     tier: winner.tier,
-    votes: total,
-    confidence: Number((winner.n / total).toFixed(3)),
+    votes: typeof distinctCount === "number" ? distinctCount : Math.round(totalWeight),
+    confidence: Number((winner.n / totalWeight).toFixed(3)),
+    roundedDist,
   };
 }
 
@@ -344,9 +632,10 @@ function upsertCrowdRow(
   targetKey: string,
   targetType: "item" | "product" | "pref",
   dist: Partial<Record<DealTier, number>>,
+  distinctCount?: number,
 ): void {
-  const agg = aggregateVotes(dist);
-  if (!agg) {
+  const agg = aggregateVotes(dist, distinctCount);
+  if (!agg || agg.votes <= 0) {
     run("DELETE FROM crowd_tier_consensus WHERE target_key = ?", targetKey);
     return;
   }
@@ -364,31 +653,87 @@ function upsertCrowdRow(
     agg.tier,
     agg.votes,
     agg.confidence,
-    JSON.stringify(dist),
+    JSON.stringify(agg.roundedDist),
     new Date().toISOString(),
   );
 }
 
-/** 单条增量重算：用户对某条手动调级后毫秒级更新该条目及其同标品的群体共识。 */
+/** 使用时间衰减与可信度加权汇总单条投票，并在有显式投票时叠加地域隔离后的隐式行为微调。 */
+function buildWeightedItemDist(params: {
+  votes: ReadonlyArray<{ user_id: number; tier: string; updated_at: string }>;
+  itemRegion: string | null;
+  behaviorEvents: ReadonlyArray<{ user_id: number; event_type: string; region: string | null; weight: number; created_at: string }>;
+  userWeights: Map<number, number>;
+  nowMs: number;
+}): { dist: Partial<Record<DealTier, number>>; distinctVoters: number } {
+  const dist: Partial<Record<DealTier, number>> = {};
+  const voters = new Set<number>();
+  for (const r of params.votes) {
+    if (!isDealTier(r.tier)) continue;
+    const cred = params.userWeights.get(r.user_id) ?? 0.85;
+    if (cred <= 0) continue;
+    voters.add(r.user_id);
+    const w = cred * computeTimeDecay(r.updated_at, params.nowMs, 72);
+    dist[r.tier] = (dist[r.tier] ?? 0) + w;
+  }
+  if (voters.size > 0 && params.behaviorEvents.length > 0) {
+    let posNudge = 0;
+    let negNudge = 0;
+    for (const ev of params.behaviorEvents) {
+      // 已主动投票用户的行为不再重复叠加，防止单人刷权重
+      if (voters.has(ev.user_id)) continue;
+      const decay = computeTimeDecay(ev.created_at, params.nowMs, 24);
+      const base = Math.min(Number(ev.weight ?? 0.5), 1.5) * decay * 0.25;
+      if (ev.event_type === "star") {
+        posNudge += base;
+      } else if (ev.event_type === "block" || ev.event_type === "ignore") {
+        // 地域隔离：若条目限定地区且负反馈来自其他地区/未知地区，大幅降低其对默认降级的拖累
+        const isCrossRegion = Boolean(params.itemRegion && (!ev.region || ev.region !== params.itemRegion));
+        negNudge += isCrossRegion ? base * 0.25 : base;
+      }
+    }
+    if (posNudge > 0) dist.high = (dist.high ?? 0) + Math.min(posNudge, 0.9);
+    if (negNudge > 0) dist.daily = (dist.daily ?? 0) + Math.min(negNudge, 0.9);
+  }
+  return { dist, distinctVoters: voters.size };
+}
+
+/** 单条增量重算：将单条目投票按时间衰减+用户可信度聚合入群体共识及同标品共识。 */
 export function recomputeCrowdForItem(itemId: number): void {
-  const itemRows = all<{ tier: string; n: number }>(
-    `SELECT tier, COUNT(DISTINCT user_id) AS n
-       FROM user_tier_overrides
-      WHERE item_id = ?
-      GROUP BY tier`,
+  const nowMs = Date.now();
+  const userWeights = loadUserCredibilityMap();
+  const meta = get<{ product_key: string | null; title: string; summary: string | null }>(
+    "SELECT product_key, title, summary FROM items WHERE id = ?",
     itemId,
   );
-  const itemDist: Partial<Record<DealTier, number>> = {};
-  for (const r of itemRows) {
-    if (isDealTier(r.tier)) itemDist[r.tier] = Number(r.n ?? 0);
-  }
-  upsertCrowdRow(`item:${itemId}`, "item", itemDist);
+  const itemRows = all<{ user_id: number; tier: string; updated_at: string }>(
+    `SELECT user_id, tier, updated_at
+       FROM user_tier_overrides
+      WHERE item_id = ?`,
+    itemId,
+  );
+  const behaviorEvents = all<{ user_id: number; event_type: string; region: string | null; weight: number; created_at: string }>(
+    `SELECT user_id, event_type, region, weight, created_at
+       FROM item_behavior_events
+      WHERE item_id = ? AND event_type IN ('star', 'block', 'ignore')
+      ORDER BY created_at DESC
+      LIMIT 100`,
+    itemId,
+  );
+  const itemRegion = meta ? extractDealRegion(`${meta.title} ${meta.summary ?? ""}`) : null;
+  const { dist, distinctVoters } = buildWeightedItemDist({
+    votes: itemRows,
+    itemRegion,
+    behaviorEvents,
+    userWeights,
+    nowMs,
+  });
+  upsertCrowdRow(`item:${itemId}`, "item", dist, distinctVoters);
 
-  const meta = get<{ product_key: string | null }>("SELECT product_key FROM items WHERE id = ?", itemId);
   if (meta?.product_key) {
-    // 同一用户在同标品下只计最新一票，防单人刷票
-    const prodRows = all<{ user_id: number; tier: string }>(
-      `SELECT u.user_id, u.tier
+    // 同一用户在同标品下只计最新一票，防单人刷票，并叠加时间衰减与可信度
+    const prodRows = all<{ user_id: number; tier: string; updated_at: string }>(
+      `SELECT u.user_id, u.tier, u.updated_at
          FROM user_tier_overrides u
          JOIN items i ON i.id = u.item_id
         WHERE i.product_key = ?
@@ -399,61 +744,106 @@ export function recomputeCrowdForItem(itemId: number): void {
     const prodDist: Partial<Record<DealTier, number>> = {};
     for (const r of prodRows) {
       if (seenUsers.has(r.user_id) || !isDealTier(r.tier)) continue;
+      const cred = userWeights.get(r.user_id) ?? 0.85;
+      if (cred <= 0) continue;
       seenUsers.add(r.user_id);
-      prodDist[r.tier] = (prodDist[r.tier] ?? 0) + 1;
+      const w = cred * computeTimeDecay(r.updated_at, nowMs, 72);
+      prodDist[r.tier] = (prodDist[r.tier] ?? 0) + w;
     }
-    upsertCrowdRow(`product:${meta.product_key}`, "product", prodDist);
+    upsertCrowdRow(`product:${meta.product_key}`, "product", prodDist, seenUsers.size);
   }
 }
 
 /** 汇总全体用户的 P2 个人偏好趋势，供管理员在策略面板查看并一键采纳为全局默认规则。 */
 export function recomputeCrowdPreferenceTrends(): number {
-  const rows = all<{ match_type: string; match_value: string; target_tier: string; n: number }>(
-    `SELECT match_type, LOWER(TRIM(match_value)) AS match_value, target_tier, COUNT(DISTINCT user_id) AS n
+  const userWeights = loadUserCredibilityMap();
+  const nowMs = Date.now();
+  const rows = all<{ user_id: number; match_type: string; match_value: string; target_tier: string; updated_at: string }>(
+    `SELECT user_id, match_type, LOWER(TRIM(match_value)) AS match_value, target_tier, updated_at
        FROM user_tier_preferences
-      WHERE enabled = 1
-      GROUP BY match_type, LOWER(TRIM(match_value)), target_tier`,
+      WHERE enabled = 1`,
   );
-  const grouped = new Map<string, Partial<Record<DealTier, number>>>();
+  const grouped = new Map<string, { users: Set<number>; dist: Partial<Record<DealTier, number>> }>();
   for (const r of rows) {
     if (!isTierPrefMatchType(r.match_type) || !isDealTier(r.target_tier) || !r.match_value) continue;
+    const cred = userWeights.get(r.user_id) ?? 0.85;
+    if (cred <= 0) continue;
     const key = `pref:${r.match_type}:${r.match_value}`;
-    const dist = grouped.get(key) ?? {};
-    dist[r.target_tier] = (dist[r.target_tier] ?? 0) + Number(r.n ?? 0);
-    grouped.set(key, dist);
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { users: new Set<number>(), dist: {} };
+      grouped.set(key, entry);
+    }
+    entry.users.add(r.user_id);
+    const w = cred * computeTimeDecay(r.updated_at, nowMs, 168);
+    entry.dist[r.target_tier] = (entry.dist[r.target_tier] ?? 0) + w;
   }
   tx(() => {
     run("DELETE FROM crowd_tier_consensus WHERE target_type = 'pref'");
-    for (const [k, dist] of grouped.entries()) {
-      upsertCrowdRow(k, "pref", dist);
+    for (const [k, entry] of grouped.entries()) {
+      upsertCrowdRow(k, "pref", entry.dist, entry.users.size);
     }
   });
   return grouped.size;
 }
 
-/** 全量重算大数据群体共识（单条 + 标品 + 偏好趋势）。 */
+/** 全量重算大数据群体共识（单条 + 标品 + 偏好趋势），顺带清理 30 天前过期行为流。 */
 export function recomputeAllCrowdConsensus(): {
   itemTargets: number;
   productTargets: number;
   prefTrends: number;
   reachedThreshold: number;
 } {
-  const policy = getAdminTierPolicy();
-  const itemRows = all<{ item_id: number; tier: string; n: number }>(
-    `SELECT item_id, tier, COUNT(DISTINCT user_id) AS n
-       FROM user_tier_overrides
-      GROUP BY item_id, tier`,
-  );
-  const byItem = new Map<number, Partial<Record<DealTier, number>>>();
-  for (const r of itemRows) {
-    if (!isDealTier(r.tier)) continue;
-    const dist = byItem.get(r.item_id) ?? {};
-    dist[r.tier] = Number(r.n ?? 0);
-    byItem.set(r.item_id, dist);
+  // 先冲刷尚未落盘的防抖队列，避免与全量任务重复/遗漏
+  pendingCrowdItems.clear();
+  pendingPrefTrends = false;
+  if (crowdFlushTimer) {
+    clearTimeout(crowdFlushTimer);
+    crowdFlushTimer = null;
   }
 
-  const prodRaw = all<{ product_key: string; user_id: number; tier: string }>(
-    `SELECT i.product_key, u.user_id, u.tier
+  const nowMs = Date.now();
+  const expireBefore = new Date(nowMs - 30 * 86_400_000).toISOString();
+  run("DELETE FROM item_behavior_events WHERE created_at < ?", expireBefore);
+
+  const policy = getAdminTierPolicy();
+  const userWeights = loadUserCredibilityMap();
+  const itemRows = all<{ item_id: number; user_id: number; tier: string; updated_at: string; title: string; summary: string | null }>(
+    `SELECT u.item_id, u.user_id, u.tier, u.updated_at, i.title, i.summary
+       FROM user_tier_overrides u
+       JOIN items i ON i.id = u.item_id`,
+  );
+  const votesByItem = new Map<
+    number,
+    { itemRegion: string | null; votes: Array<{ user_id: number; tier: string; updated_at: string }> }
+  >();
+  for (const r of itemRows) {
+    if (!isDealTier(r.tier)) continue;
+    let entry = votesByItem.get(r.item_id);
+    if (!entry) {
+      entry = { itemRegion: extractDealRegion(`${r.title} ${r.summary ?? ""}`), votes: [] };
+      votesByItem.set(r.item_id, entry);
+    }
+    entry.votes.push({ user_id: r.user_id, tier: r.tier, updated_at: r.updated_at });
+  }
+
+  const recentEvents = all<{ item_id: number; user_id: number; event_type: string; region: string | null; weight: number; created_at: string }>(
+    `SELECT item_id, user_id, event_type, region, weight, created_at
+       FROM item_behavior_events
+      WHERE event_type IN ('star', 'block', 'ignore')
+      ORDER BY created_at DESC
+      LIMIT 4000`,
+  );
+  const eventsByItem = new Map<number, typeof recentEvents>();
+  for (const ev of recentEvents) {
+    if (!votesByItem.has(ev.item_id)) continue;
+    const arr = eventsByItem.get(ev.item_id) ?? [];
+    arr.push(ev);
+    eventsByItem.set(ev.item_id, arr);
+  }
+
+  const prodRaw = all<{ product_key: string; user_id: number; tier: string; updated_at: string }>(
+    `SELECT i.product_key, u.user_id, u.tier, u.updated_at
        FROM user_tier_overrides u
        JOIN items i ON i.id = u.item_id
       WHERE i.product_key IS NOT NULL AND i.product_key != ''
@@ -462,6 +852,8 @@ export function recomputeAllCrowdConsensus(): {
   const byProd = new Map<string, { seen: Set<number>; dist: Partial<Record<DealTier, number>> }>();
   for (const r of prodRaw) {
     if (!isDealTier(r.tier)) continue;
+    const cred = userWeights.get(r.user_id) ?? 0.85;
+    if (cred <= 0) continue;
     let entry = byProd.get(r.product_key);
     if (!entry) {
       entry = { seen: new Set<number>(), dist: {} };
@@ -469,13 +861,23 @@ export function recomputeAllCrowdConsensus(): {
     }
     if (entry.seen.has(r.user_id)) continue;
     entry.seen.add(r.user_id);
-    entry.dist[r.tier] = (entry.dist[r.tier] ?? 0) + 1;
+    const w = cred * computeTimeDecay(r.updated_at, nowMs, 72);
+    entry.dist[r.tier] = (entry.dist[r.tier] ?? 0) + w;
   }
 
   tx(() => {
     run("DELETE FROM crowd_tier_consensus WHERE target_type IN ('item', 'product')");
-    for (const [id, dist] of byItem.entries()) upsertCrowdRow(`item:${id}`, "item", dist);
-    for (const [pk, entry] of byProd.entries()) upsertCrowdRow(`product:${pk}`, "product", entry.dist);
+    for (const [id, entry] of votesByItem.entries()) {
+      const { dist, distinctVoters } = buildWeightedItemDist({
+        votes: entry.votes,
+        itemRegion: entry.itemRegion,
+        behaviorEvents: eventsByItem.get(id) ?? [],
+        userWeights,
+        nowMs,
+      });
+      upsertCrowdRow(`item:${id}`, "item", dist, distinctVoters);
+    }
+    for (const [pk, entry] of byProd.entries()) upsertCrowdRow(`product:${pk}`, "product", entry.dist, entry.seen.size);
   });
 
   const prefTrends = recomputeCrowdPreferenceTrends();
@@ -489,10 +891,223 @@ export function recomputeAllCrowdConsensus(): {
     )?.n ?? 0;
 
   return {
-    itemTargets: byItem.size,
+    itemTargets: votesByItem.size,
     productTargets: byProd.size,
     prefTrends,
     reachedThreshold: Number(reached),
+  };
+}
+
+const TOPIC_STOPWORDS = new Set([
+  "线报", "好单线报", "线报酷", "淘宝", "天猫", "京东", "拼多多", "抖音", "美团", "饿了么",
+  "优惠", "活动", "红包", "包邮", "立减", "到手", "神价", "好价", "特价", "凑单", "叠加",
+  "福利", "官方", "旗舰店", "自营", "plus", "vip", "bug", "京东自营",
+]);
+
+function extractBehaviorTopics(title: string, productKey: string | null): string[] {
+  const out: string[] = [];
+  const cleanTitle = title
+    .replace(/\[[^\]]{1,24}\]/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\d+(?:\.\d+)?\s*(?:元|块|折|件|盒|瓶|包|袋|g|kg|ml|l|gb|tb|\/[^\s]+)/gi, " ")
+    .trim();
+
+  if (productKey && productKey.trim().length >= 2 && productKey.length <= 24) {
+    out.push(productKey.trim());
+  }
+  // 抽取连续汉字或英文品牌词（2~10字），剔除泛词
+  for (const m of cleanTitle.matchAll(/[A-Za-z][A-Za-z0-9-]{2,15}|[\u4e00-\u9fa5]{2,8}/g)) {
+    const token = m[0].trim();
+    const low = token.toLowerCase();
+    if (TOPIC_STOPWORDS.has(low)) continue;
+    if (!out.includes(token)) out.push(token);
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+/**
+ * 多维行为统计学预聚合（时间衰减 + 地域隔离 + 可信度加权）：
+ * 无论全站点击达到何种量级，均先经 SQL + 内存统计压缩为 <=450 字紧凑摘要再喂给 AI 蒸馏模型。
+ */
+export function buildCrowdTrendDigest(windowHours = 168): CrowdTrendDigest {
+  const nowMs = Date.now();
+  const safeWindow = Math.min(Math.max(Math.round(windowHours), 1), 720);
+  const sinceIso = new Date(nowMs - safeWindow * 3_600_000).toISOString();
+
+  const events = all<{
+    item_id: number;
+    user_id: number;
+    event_type: string;
+    region: string | null;
+    weight: number;
+    created_at: string;
+    title: string;
+    summary: string | null;
+    product_key: string | null;
+  }>(
+    `SELECT e.item_id, e.user_id, e.event_type, e.region, e.weight, e.created_at,
+            i.title, i.summary, i.product_key
+       FROM item_behavior_events e
+       JOIN items i ON i.id = e.item_id
+      WHERE e.created_at >= ?
+      ORDER BY e.created_at DESC
+      LIMIT 3000`,
+    sinceIso,
+  );
+
+  const activeUsersSet = new Set<number>();
+  type TopicAgg = {
+    term: string;
+    users: Set<number>;
+    posScore: number;
+    negScore: number;
+    stars: number;
+    opens: number;
+    negatives: number;
+    regionalIgnored: number;
+  };
+  type RegionAgg = {
+    region: string;
+    users: Set<number>;
+    hotScore: number;
+    sampleTitle: string;
+  };
+
+  const topics = new Map<string, TopicAgg>();
+  const regions = new Map<string, RegionAgg>();
+
+  for (const ev of events) {
+    activeUsersSet.add(ev.user_id);
+    const decay = computeTimeDecay(ev.created_at, nowMs, 24);
+    const w = Math.max(0.1, Number(ev.weight ?? 0.5)) * decay;
+    const itemRegion = extractDealRegion(`${ev.title} ${ev.summary ?? ""}`);
+
+    if (itemRegion && (ev.event_type === "star" || ev.event_type === "open_url" || ev.event_type === "tier_vote")) {
+      let rAgg = regions.get(itemRegion);
+      if (!rAgg) {
+        rAgg = { region: itemRegion, users: new Set<number>(), hotScore: 0, sampleTitle: ev.title.slice(0, 22) };
+        regions.set(itemRegion, rAgg);
+      }
+      rAgg.users.add(ev.user_id);
+      rAgg.hotScore += w;
+    }
+
+    const terms = extractBehaviorTopics(ev.title, ev.product_key);
+    for (const term of terms) {
+      const key = term.toLowerCase();
+      let tAgg = topics.get(key);
+      if (!tAgg) {
+        tAgg = {
+          term,
+          users: new Set<number>(),
+          posScore: 0,
+          negScore: 0,
+          stars: 0,
+          opens: 0,
+          negatives: 0,
+          regionalIgnored: 0,
+        };
+        topics.set(key, tAgg);
+      }
+      tAgg.users.add(ev.user_id);
+
+      if (ev.event_type === "star") {
+        tAgg.posScore += w * 1.6;
+        tAgg.stars += 1;
+      } else if (ev.event_type === "open_url") {
+        tAgg.posScore += w * 0.7;
+        tAgg.opens += 1;
+      } else if (ev.event_type === "tier_vote") {
+        tAgg.posScore += w * 1.1;
+      } else if (ev.event_type === "block" || ev.event_type === "ignore") {
+        if (itemRegion && (!ev.region || ev.region !== itemRegion)) {
+          // 地域限定商品被跨区/未填地区用户忽略，只作温和隔离计数，避免污染全局屏蔽倾向
+          tAgg.regionalIgnored += 1;
+          tAgg.negScore += w * 0.2;
+        } else {
+          tAgg.negatives += 1;
+          tAgg.negScore += w * (ev.event_type === "block" ? 1.6 : 1.0);
+        }
+      }
+    }
+  }
+
+  const risingTopics = [...topics.values()]
+    .filter((t) => t.posScore >= 1.5 && t.posScore > t.negScore * 1.5)
+    .sort((a, b) => b.posScore - a.posScore || b.users.size - a.users.size)
+    .slice(0, 5)
+    .map((t) => ({
+      term: t.term,
+      score: roundScore(t.posScore),
+      users: t.users.size,
+      stars: t.stars,
+      opens: t.opens,
+    }));
+
+  const negativeSignals = [...topics.values()]
+    .filter((t) => t.negatives > 0 && t.negScore >= 1.4 && t.negScore > t.posScore * 1.2)
+    .sort((a, b) => b.negScore - a.negScore || b.negatives - a.negatives)
+    .slice(0, 5)
+    .map((t) => ({
+      term: t.term,
+      ratio: Number((t.negScore / Math.max(t.negScore + t.posScore, 0.1)).toFixed(2)),
+      users: t.users.size,
+      negatives: t.negatives,
+      regionalIgnored: t.regionalIgnored,
+    }));
+
+  const regionalTrends = [...regions.values()]
+    .filter((r) => r.hotScore >= 1.0)
+    .sort((a, b) => b.hotScore - a.hotScore)
+    .slice(0, 4)
+    .map((r) => ({
+      region: r.region,
+      label: `${r.region}限定热议（如「${r.sampleTitle}」）`,
+      hotScore: roundScore(r.hotScore),
+      users: r.users.size,
+    }));
+
+  const consensusRows = all<{ target_key: string; target_type: string; tier: string; vote_count: number; confidence: number }>(
+    `SELECT target_key, target_type, tier, vote_count, confidence
+       FROM crowd_tier_consensus
+      WHERE target_type IN ('product', 'pref') AND vote_count >= 2 AND confidence >= 0.6
+      ORDER BY vote_count DESC, confidence DESC
+      LIMIT 5`,
+  );
+
+  const summaryLines: string[] = [];
+  if (risingTopics.length) {
+    summaryLines.push(
+      `高点击/高收藏上升主题：${risingTopics.map((x) => `${x.term}(热度${x.score}/${x.users}人)`).join("、")}`,
+    );
+  }
+  if (negativeSignals.length) {
+    summaryLines.push(
+      `高频屏蔽/忽略主题：${negativeSignals.map((x) => `${x.term}(负向率${Math.round(x.ratio * 100)}%/${x.users}人)`).join("、")}`,
+    );
+  }
+  if (regionalTrends.length) {
+    summaryLines.push(
+      `地域限定热点（已做跨区隔离）：${regionalTrends.map((x) => `${x.region}·热度${x.hotScore}`).join("、")}`,
+    );
+  }
+  if (consensusRows.length) {
+    const cDesc = consensusRows
+      .filter((r) => isDealTier(r.tier))
+      .map((r) => `${r.target_key.replace(/^(?:product|pref):/, "")}→${r.tier}(${r.vote_count}人/${Math.round(r.confidence * 100)}%)`)
+      .join("、");
+    if (cDesc) summaryLines.push(`用户高频一致定调：${cDesc}`);
+  }
+
+  return {
+    windowHours: safeWindow,
+    activeUsers: activeUsersSet.size,
+    totalEvents: events.length,
+    risingTopics,
+    negativeSignals,
+    regionalTrends,
+    summaryLines,
   };
 }
 
@@ -502,6 +1117,7 @@ export function getCrowdConsensusOverview(limit = 20): {
   distinctUsers: number;
   adminItemOverrides: number;
   reachedConsensus: number;
+  behaviorInsights: CrowdTrendDigest;
   trends: Array<{
     targetKey: string;
     targetType: "item" | "product" | "pref";
@@ -596,6 +1212,7 @@ export function getCrowdConsensusOverview(limit = 20): {
     distinctUsers: Number(distinctUsers),
     adminItemOverrides: Number(adminItemOverrides),
     reachedConsensus: Number(reachedConsensus),
+    behaviorInsights: buildCrowdTrendDigest(168),
     trends,
   };
 }

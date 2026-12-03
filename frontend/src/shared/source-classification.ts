@@ -12,6 +12,7 @@ export type SourceHints = {
 export const DEFAULT_FIXED_CATEGORIES: Readonly<Record<string, Category>> = {
   "linuxdo-resource": "pan",
   "xianbao-fun": "offline",
+  "zhetaoke-qun": "offline",
 };
 
 export function fixedCategoryForSource(sourceId: string, hints?: SourceHints): Category | null {
