@@ -664,6 +664,76 @@ export function ensurePriceHistoryBootstrapped(): void {
   }
 }
 
+/** 一次性修复历史入库条目的误判价格（如把「减 647.87 元」「0.008元/页」当成到手价），并联动刷新对应历史低价目录。 */
+export function repairMispricedItemsOnce(): { updatedItems: number; updatedObs: number; recomputedProducts: number } {
+  const done = get<{ value: string }>("SELECT value FROM settings WHERE key = 'pricing_repair_v1'")?.value;
+  if (done) return { updatedItems: 0, updatedObs: 0, recomputedProducts: 0 };
+
+  const rows = all<{
+    id: number;
+    title: string;
+    summary: string | null;
+    price: number | null;
+    is_free: number;
+    product_key: string | null;
+  }>("SELECT id, title, summary, price, is_free, product_key FROM items WHERE status != 'ignored'");
+
+  let updatedItems = 0;
+  let updatedObs = 0;
+  const affectedProducts = new Set<string>();
+
+  tx(() => {
+    for (const r of rows) {
+      const next = extractPrice(r.title, r.summary);
+      const nextPrice = next.price;
+      const nextIsFree = next.isFree ? 1 : 0;
+      const prevPrice = r.price;
+      const priceDiff =
+        (prevPrice === null) !== (nextPrice === null) ||
+        (prevPrice !== null && nextPrice !== null && Math.abs(prevPrice - nextPrice) > 0.01);
+      if (!priceDiff && r.is_free === nextIsFree) continue;
+
+      run("UPDATE items SET price = ?, is_free = ? WHERE id = ?", nextPrice, nextIsFree, r.id);
+      updatedItems += 1;
+
+      const obsRows = all<{ id: number; product_key: string; quantity: number }>(
+        "SELECT id, product_key, quantity FROM price_observations WHERE item_id = ?",
+        r.id,
+      );
+      for (const obs of obsRows) {
+        affectedProducts.add(obs.product_key);
+        if (nextPrice !== null && nextPrice > 0) {
+          const unitPrice = Math.round((nextPrice / Math.max(obs.quantity, 0.001)) * 100) / 100;
+          run("UPDATE price_observations SET total_price = ?, unit_price = ? WHERE id = ?", nextPrice, unitPrice, obs.id);
+          updatedObs += 1;
+        } else {
+          run("DELETE FROM price_observations WHERE id = ?", obs.id);
+          run(
+            "UPDATE items SET unit_price = NULL, price_signal = NULL WHERE id = ?",
+            r.id,
+          );
+          updatedObs += 1;
+        }
+      }
+      if (obsRows.length === 0 && r.product_key && nextPrice !== null && nextPrice > 0) {
+        affectedProducts.add(r.product_key);
+      }
+    }
+
+    for (const pk of affectedProducts) {
+      recomputeProductCatalog(pk);
+    }
+
+    run(
+      "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES('pricing_repair_v1', ?, ?)",
+      String(updatedItems),
+      new Date().toISOString(),
+    );
+  });
+
+  return { updatedItems, updatedObs, recomputedProducts: affectedProducts.size };
+}
+
 /** 获取单条商品的跨平台 + 跨时段（30天/90天/全历史）比价详情。 */
 export function getItemPriceComparison(itemId: number): ItemPriceComparison {
   const empty: ItemPriceComparison = {

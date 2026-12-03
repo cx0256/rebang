@@ -22,12 +22,18 @@ import { purgeExpiredSessions } from "./auth.ts";
 import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
-import { ensurePriceHistoryBootstrapped } from "./enrich/price-history.ts";
+import { ensurePriceHistoryBootstrapped, repairMispricedItemsOnce } from "./enrich/price-history.ts";
 import { ensureDealFacetsBootstrapped } from "./enrich/deal-facets.ts";
 
 migrate();
 ensureSources();
 ensurePriceHistoryBootstrapped();
+const priceRepair = repairMispricedItemsOnce();
+if (priceRepair.updatedItems > 0) {
+  console.log(
+    `[pricing] 已修复 ${priceRepair.updatedItems} 条历史价格（联动修正 ${priceRepair.updatedObs} 条比价观测、重算 ${priceRepair.recomputedProducts} 个标品）`,
+  );
+}
 const facetsBackfilled = ensureDealFacetsBootstrapped();
 if (facetsBackfilled) console.log(`[facets] 已回填 ${facetsBackfilled} 条实物福利的平台与渠道标签`);
 const rerouted = reconcileFixedSourceCategories();
