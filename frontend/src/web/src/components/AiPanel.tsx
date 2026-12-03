@@ -32,6 +32,7 @@ import { AI_PROVIDER_LABELS, inferAiProvider } from "../../../shared/ai-models.t
 import type { AiFailoverNotice, AiLearningOverview, AiModelPreset, AiPayload, AiSettings, AiSourceMode, AiStage, AiStats, PublicAiModelProfile, Source } from "../types.ts";
 import { t } from "../lib/i18n.ts";
 import { AiModelPicker } from "./AiModelPicker.tsx";
+import { AiProtocolField } from "./AiProtocolField.tsx";
 
 const STAGE_META: Record<AiStage, { label: string; cls: string }> = {
   sync: { label: t("推送前同步"), cls: "bg-brand-subtle text-accent border-brand-border" },
@@ -926,6 +927,7 @@ export function AiPanel({
     try {
       const draft: Record<string, unknown> = {
         profileId: effectiveSelectedId || undefined,
+        protocol: form?.protocol,
         baseUrl: form?.baseUrl ?? "",
         model: form?.model ?? "",
         apiKey: (form?.apiKey ?? "").startsWith("••••") ? "" : (form?.apiKey ?? ""),
@@ -1396,7 +1398,7 @@ export function AiPanel({
                   </div>
 
                   {/* 柔和流光进度条 */}
-                  <div className="relative h-2 overflow-hidden rounded-full bg-knob/80 ring-1 ring-brand-border/60">
+                  <div className="relative h-2 overflow-hidden rounded-full bg-ink-100 ring-1 ring-brand-border/60">
                     <div
                       className="relative h-full overflow-hidden rounded-full bg-accent-solid transition-[width] duration-300 ease-out"
                       style={{ width: Math.max(6, pct) + "%" }}
@@ -1422,7 +1424,7 @@ export function AiPanel({
                       {job.recentEvents.slice(0, 4).map((ev, idx) => (
                         <div
                           key={ev.title + idx}
-                          className="ai-enter flex items-center gap-2 rounded bg-knob/85 px-2.5 py-1 text-[12px]"
+                          className="ai-enter flex items-center gap-2 rounded bg-surface-muted px-2.5 py-1 text-[12px]"
                         >
                           <span className={"shrink-0 " + (ev.keep ? "text-deal" : "text-alert")}>
                             {ev.keep ? <Check size={12} /> : <CircleX size={12} />}
@@ -2004,8 +2006,10 @@ export function AiPanel({
           </div>
         </div>
 
-        {/* 模型切换/保存错误提示与自动切换状态 */}
-        {failoverBannerNode}
+          <AiProtocolField value={form.protocol} onChange={(protocol) => setForm({ ...form, protocol })} />
+
+          {/* 模型切换/保存错误提示与自动切换状态 */}
+          {failoverBannerNode}
         {modelError && (
           <div className="flex items-start justify-between gap-2 rounded-lg border border-alert-border bg-alert-subtle px-3 py-2 text-[12px] text-alert">
             <div className="flex items-start gap-2">
@@ -2796,6 +2800,7 @@ export function AiPanel({
               const isEditingActive = !selectedProfile || selectedProfile.id === s.activeProfileId;
               void save({
                 enabled: form.enabled,
+                protocol: form.protocol,
                 ...(isEditingActive
                   ? {
                       baseUrl: form.baseUrl,

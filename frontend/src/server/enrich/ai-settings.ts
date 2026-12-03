@@ -1,4 +1,6 @@
 import { config } from "../config.ts";
+import { normalizeAiProtocol, type AiProtocol } from "../../shared/ai-protocol.ts";
+import { requestAiText } from "./ai-client.ts";
 import { all, get, run } from "../db.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { isNoiseTitle } from "./noise.ts";
@@ -49,7 +51,9 @@ export type AiSourceMode = "all" | "exclude" | "only";
 export type AiSettings = {
   /** 总开关：关掉后采集不再自动送审 */
   enabled: boolean;
-  /** OpenAI 兼容端点，带 /v1 */
+  /** 协议类型：缺省/空值保持 Chat Completions；response 使用 Responses。 */
+  protocol?: AiProtocol;
+  /** OpenAI 兼容基础地址，带 /v1，不含 /chat/completions 或 /responses */
   baseUrl: string;
   /** 密钥；界面只显示末四位 */
   apiKey: string;
@@ -153,6 +157,7 @@ const DEFAULT_PROMPT = [
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   enabled: Boolean(config.aiBaseUrl && config.aiModel),
+  protocol: normalizeAiProtocol(config.aiProtocol),
   baseUrl: config.aiBaseUrl,
   apiKey: config.aiApiKey,
   model: config.aiModel,
@@ -386,6 +391,7 @@ function normalizeSettings(raw: Partial<AiSettings>, base: AiSettings): AiSettin
 
   return ensureProfilesHydrated({
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : hydratedBase.enabled,
+    protocol: normalizeAiProtocol(raw.protocol ?? hydratedBase.protocol),
     baseUrl: nextBaseUrl,
     apiKey: nextApiKey,
     model: nextModel,
@@ -932,6 +938,7 @@ export function publicAiSettings(s = getAiSettings()) {
   return {
     apiKey: "",
     enabled: s.enabled,
+    protocol: normalizeAiProtocol(s.protocol),
     baseUrl: s.baseUrl,
     model: s.model,
     maxItems: s.maxItems,
@@ -1368,13 +1375,14 @@ async function callOnce(
   s: AiSettings,
   batchContext?: BatchPromptContext,
 ): Promise<CallResult> {
-  const endpoint = s.baseUrl.replace(/\/+$/, "") + "/chat/completions";
   const timeoutMs = s.timeoutSec * 1000;
   const allowIntraModelSwitch = isAutoFallbackEnabled(s);
   const allCandidates = getCandidateModels(s.model);
   const candidates = allowIntraModelSwitch ? allCandidates : allCandidates.slice(0, 1);
   if (!candidates.length) throw new Error("未配置 AI 模型名称");
 
+  const useResponses = normalizeAiProtocol(s.protocol) === "response";
+  const endpoint = s.baseUrl.replace(/\/+$/, "") + "/chat/completions";
   let lastError: Error | null = null;
 
   for (let i = 0; i < candidates.length; i += 1) {
@@ -1384,39 +1392,51 @@ async function callOnce(
     const t0 = Date.now();
     const tag = `[ai] (${activeModel}) batch n=${payload.length} idx=${payload[0]?.index ?? "-"}`;
     try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(s.apiKey ? { authorization: "Bearer " + s.apiKey } : {}),
-        },
-        body: JSON.stringify({
-          model: activeModel,
-          temperature: typeof s.temperature === "number" && Number.isFinite(s.temperature) ? s.temperature : 0,
-          ...buildExtraProviderParams(s.baseUrl, activeModel, s.extraBody, s.maxCompletionTokens),
-          messages: [
-            { role: "system", content: buildSystemPrompt(s, batchContext) },
-            { role: "user", content: JSON.stringify(payload) },
-          ],
-        }),
-        signal: ac.signal,
-      });
-      const ttfb = Date.now() - t0;
-      if (!res.ok) {
-        const errText = (await res.text()).slice(0, 240);
-        const shouldFailover = allowIntraModelSwitch && markModelCooldown(activeModel, res.status, errText);
-        if (shouldFailover && i < candidates.length - 1) {
-          console.warn(
-            `[ai] 模型 ${activeModel} 额度耗尽或限流 (HTTP ${res.status})，自动切换至 ${candidates[i + 1]}`,
-          );
-          lastError = new Error(formatAiHttpError(res.status, errText, activeModel));
-          continue;
+      let content = "";
+      let ttfb = 0;
+      if (useResponses) {
+        const res = await requestAiText(
+          { baseUrl: s.baseUrl, apiKey: s.apiKey, model: activeModel, protocol: "response" },
+          { system: buildSystemPrompt(s, batchContext), user: JSON.stringify(payload) },
+          { signal: ac.signal },
+        );
+        content = res.content;
+        ttfb = res.ttfbMs;
+      } else {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(s.apiKey ? { authorization: "Bearer " + s.apiKey } : {}),
+          },
+          body: JSON.stringify({
+            model: activeModel,
+            temperature: typeof s.temperature === "number" && Number.isFinite(s.temperature) ? s.temperature : 0,
+            ...buildExtraProviderParams(s.baseUrl, activeModel, s.extraBody, s.maxCompletionTokens),
+            messages: [
+              { role: "system", content: buildSystemPrompt(s, batchContext) },
+              { role: "user", content: JSON.stringify(payload) },
+            ],
+          }),
+          signal: ac.signal,
+        });
+        ttfb = Date.now() - t0;
+        if (!res.ok) {
+          const errText = (await res.text()).slice(0, 240);
+          const shouldFailover = allowIntraModelSwitch && markModelCooldown(activeModel, res.status, errText);
+          if (shouldFailover && i < candidates.length - 1) {
+            console.warn(
+              `[ai] 模型 ${activeModel} 额度耗尽或限流 (HTTP ${res.status})，自动切换至 ${candidates[i + 1]}`,
+            );
+            lastError = new Error(formatAiHttpError(res.status, errText, activeModel));
+            continue;
+          }
+          throw new Error(formatAiHttpError(res.status, errText, activeModel));
         }
-        throw new Error(formatAiHttpError(res.status, errText, activeModel));
+        const data = (await res.json()) as { model?: string; choices?: { message?: { content?: string } }[] };
+        content = data.choices?.[0]?.message?.content ?? "";
       }
-      const data = (await res.json()) as { model?: string; choices?: { message?: { content?: string } }[] };
       console.log(`${tag} 完成 ${Date.now() - t0}ms（响应头 ${ttfb}ms）`);
-      const content = data.choices?.[0]?.message?.content ?? "";
       const expectedIndexes = payload.map((item) => item.index);
       const { verdicts, repaired, dropped } = normalizeModelVerdicts(content, expectedIndexes, activeModel);
       if (repaired > 0 || dropped > 0) {

@@ -28,6 +28,7 @@ import {
   Code,
   CheckCheck,
   Flame,
+  Globe,
   Newspaper,
   TrendingUp,
   MapPin,
@@ -47,13 +48,14 @@ import { LangSwitch } from "./components/LangSwitch.tsx";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
 import { WorkspaceScopeBar } from "./components/WorkspaceScope.tsx";
 import { FeedViewSwitch } from "./components/FeedViewSwitch.tsx";
+import { SearchPage } from "./components/SearchPage.tsx";
 import { FeedToolbar } from "./components/FeedToolbar.tsx";
 import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, clearToken, getToken } from "./lib/auth.ts";
 import { t } from "./lib/i18n.ts";
 import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, readFeedState, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
-import { configurationBase, configurationScope, readTab, readWorkspaceScope, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
+import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
   guestAddBlock,
   guestBatch,
@@ -318,7 +320,7 @@ const ADMIN_ENTRIES = [
 export function App() {
   const [tab, setTab] = useState<Tab>(() => readTab(typeof location === "undefined" ? "" : location.hash));
   const [initialFeed] = useState(() => readFeedState(typeof location === "undefined" ? "" : location.search));
-  const [workspaceScope, setWorkspaceScope] = useState<WorkspaceScope>(() => readWorkspaceScope(typeof location === "undefined" ? "" : location.search));
+  const [workspaceScope, setWorkspaceScope] = useState<WorkspaceScope>(() => getToken() ? "site" : readWorkspaceScope(typeof location === "undefined" ? "" : location.search));
   const [detail, setDetail] = useState<Item | null>(null);
   const [quickBlock, setQuickBlock] = useState<Item | null>(null);
   // 合并组展开：记录展开的条目 id 与其同福利的其他来源
@@ -598,6 +600,10 @@ export function App() {
   const [draftMinScore, setDraftMinScore] = useState(initialFeed.minScore);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [rebangSearch, setRebangSearch] = useState("");
+  /** 外部检索页的入口状态：从全站搜索跳过去时带上了当前关键词 */
+  const [searchSeed, setSearchSeed] = useState<{ q: string; sources: string[] }>(() =>
+    readSearchState(typeof location === "undefined" ? "" : location.hash),
+  );
 
   const clearSearch = useCallback(() => {
     setSearch("");
@@ -1359,6 +1365,7 @@ export function App() {
     { key: "rebang", label: t("热榜"), icon: TrendingUp },
     { key: "hot", label: t("今日热点"), icon: Flame },
     { key: "digest", label: t("每日精选"), icon: Radar },
+    { key: "search", label: t("外部检索"), icon: Globe },
     ...(me ? [{ key: "me" as Tab, label: t("账号与通知"), icon: User }] : []),
     ...(!adminReady && me ? [
       { key: "rules" as Tab, label: t("我的订阅与屏蔽"), icon: ShieldBan, badge: blockRules.data?.rules.length },
@@ -1596,7 +1603,7 @@ export function App() {
         {/* 导航：小屏横向可滚，桌面纵列无边框 */}
         <div className="-mx-3.5 mt-2.5 flex items-center px-3.5 pb-0.5 lg:mx-0 lg:mt-0 lg:block lg:px-0 lg:pb-0">
           <nav ref={mobileNavRef} aria-label={t("页面导航")} className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto lg:block lg:flex-none lg:space-y-0.5 lg:overflow-visible">
-          {tabs.slice(0, 4).map((t) => (
+          {tabs.slice(0, 5).map((t) => (
             <button
               key={t.key}
               type="button"
@@ -1627,9 +1634,9 @@ export function App() {
               )}
             </button>
           ))}
-          {tabs.length > 4 && <div className="mx-1 h-4 w-px shrink-0 self-center bg-ink-200 lg:hidden" />}
-          {tabs.slice(4).map((navItem, index) => {
-            const previous = tabs[index + 3];
+          {tabs.length > 5 && <div className="mx-1 h-4 w-px shrink-0 self-center bg-ink-200 lg:hidden" />}
+          {tabs.slice(5).map((navItem, index) => {
+            const previous = tabs[index + 4];
             const group = navigationGroup(navItem.key);
             return <Fragment key={navItem.key}>
               {(index === 0 || !previous || group !== navigationGroup(previous.key)) && (
@@ -1715,7 +1722,7 @@ export function App() {
             </button>
             {sidebarHidden ? (
               <nav className="flex items-center gap-1" aria-label={t("快捷导航")}>
-                {tabs.slice(0, 4).map((item) => (
+                {tabs.slice(0, 5).map((item) => (
                   <button
                     key={item.key}
                     type="button"
@@ -1874,6 +1881,7 @@ export function App() {
           {(tab === "admin" || (ADMIN_TABS.has(tab) && !((tab === "rules" || tab === "push") ? canConfigure : adminReady))) && (
             <AdminGate
               protectedMode={protectedMode}
+              authChecked={authChecked}
               entryAllowed={adminEntryAllowed}
               currentUser={me}
               onAuthChange={(authed) => {
@@ -3248,6 +3256,13 @@ export function App() {
             />
           )}
 
+          {tab === "search" && (
+            <SearchPage
+              key={`${searchSeed.q}|${searchSeed.sources.join(",")}`}
+              initialQuery={searchSeed.q}
+              initialSources={searchSeed.sources}
+            />
+          )}
           {tab === "hot" && (
             <HotPanel
               report={hot.data}
@@ -3790,9 +3805,18 @@ export function App() {
             setRebangSearch(q);
             handleTab("rebang");
           }}
+          onExternalSearch={(q) => {
+            history.replaceState(null, "", searchUrl(location.pathname, location.search, q, []));
+            setSearchSeed({ q, sources: [] });
+            setTab("search");
+          }}
           onJumpChannel={(ch) => {
             if (ch.type === "rebang") {
               handleTab("rebang");
+            } else if (ch.type === "search") {
+              history.replaceState(null, "", searchUrl(location.pathname, location.search, "", []));
+              setSearchSeed({ q: "", sources: [] });
+              setTab("search");
             } else {
               handleTab("feed", { ...DEFAULT_FEED_STATE, preset: ch.key });
             }

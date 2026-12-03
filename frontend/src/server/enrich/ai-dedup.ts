@@ -9,6 +9,8 @@ import {
   markModelCooldown,
   type AiSettings,
 } from "./ai-settings.ts";
+import { normalizeAiProtocol } from "../../shared/ai-protocol.ts";
+import { requestAiText } from "./ai-client.ts";
 
 export type DedupCandidate = {
   id: number;
@@ -134,6 +136,7 @@ export async function findSemanticDuplicatesWithAi(
   };
 
   const requestDedup = async (target: AiSettings): Promise<string> => {
+    const useResponses = normalizeAiProtocol(target.protocol) === "response";
     const endpoint = target.baseUrl.replace(/\/+$/, "") + "/chat/completions";
     const ac = new AbortController();
     const timeoutMs = Math.max(target.timeoutSec * 1000, 12_000);
@@ -142,10 +145,25 @@ export async function findSemanticDuplicatesWithAi(
       const allowIntraModelSwitch = isAutoFallbackEnabled(target);
       const allModels = getCandidateModels(target.model);
       const modelCandidates = allowIntraModelSwitch ? allModels : allModels.slice(0, 1);
-      let res: Response | null = null;
       for (let i = 0; i < modelCandidates.length; i += 1) {
         const activeModel = modelCandidates[i]!;
-        res = await fetchImpl(endpoint, {
+        if (useResponses) {
+          try {
+            const { content } = await requestAiText(
+              { baseUrl: target.baseUrl, apiKey: target.apiKey, model: activeModel, protocol: "response" },
+              { system: DEDUP_SYSTEM_PROMPT, user: JSON.stringify(payload) },
+              { signal: ac.signal, fetchImpl, errorLabel: "AI 去重", errorPreviewLength: 100 },
+            );
+            return content;
+          } catch (err) {
+            const errText = err instanceof Error ? err.message : String(err);
+            const m = /HTTP (\d+)/.exec(errText);
+            const failover = allowIntraModelSwitch && m && markModelCooldown(activeModel, Number(m[1]), errText);
+            if (failover && i < modelCandidates.length - 1) continue;
+            throw err;
+          }
+        }
+        const res = await fetchImpl(endpoint, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -162,7 +180,10 @@ export async function findSemanticDuplicatesWithAi(
           }),
           signal: ac.signal,
         });
-        if (res.ok) break;
+        if (res.ok) {
+          const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+          return data.choices?.[0]?.message?.content ?? "";
+        }
         const errText = (await res.text()).slice(0, 200);
         const failover = allowIntraModelSwitch && markModelCooldown(activeModel, res.status, errText);
         if (failover && i < modelCandidates.length - 1) {
@@ -171,11 +192,7 @@ export async function findSemanticDuplicatesWithAi(
         }
         throw new Error(`AI 去重 HTTP ${res.status} ${errText.slice(0, 100)}`);
       }
-      if (!res || !res.ok) {
-        throw new Error("AI 去重所有候选模型均不可用");
-      }
-      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      return data.choices?.[0]?.message?.content ?? "";
+      throw new Error("AI 去重所有候选模型均不可用");
     } finally {
       clearTimeout(timer);
     }

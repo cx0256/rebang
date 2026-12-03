@@ -24,9 +24,12 @@ import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { ensurePriceHistoryBootstrapped, repairMispricedItemsOnce } from "./enrich/price-history.ts";
 import { ensureDealFacetsBootstrapped } from "./enrich/deal-facets.ts";
+import { refreshTitleAliasMap } from "./enrich/alias.ts";
 
 migrate();
 ensureSources();
+// 双语别名表（中文名 -> 英文主键）先灌进纯文本聚类，否则启动初期跨源聚合会漏掉中英对报
+refreshTitleAliasMap();
 ensurePriceHistoryBootstrapped();
 const priceRepair = repairMispricedItemsOnce();
 if (priceRepair.updatedItems > 0) {

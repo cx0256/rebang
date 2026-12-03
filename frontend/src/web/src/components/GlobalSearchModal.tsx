@@ -5,6 +5,7 @@ import {
   Clock3,
   CornerDownLeft,
   Flame,
+  Globe,
   Loader2,
   Search,
   Sparkles,
@@ -35,7 +36,7 @@ type SearchScope = "all" | "items" | "rebang";
 interface QuickChannel {
   key: string;
   label: string;
-  type: "preset" | "rebang";
+  type: "preset" | "rebang" | "search";
 }
 
 const QUICK_CHANNELS: QuickChannel[] = [
@@ -45,6 +46,7 @@ const QUICK_CHANNELS: QuickChannel[] = [
   { key: "opensource", label: "开源项目", type: "preset" },
   { key: "deal", label: "黑五/好价", type: "preset" },
   { key: "rebang", label: "全网热榜", type: "rebang" },
+  { key: "search", label: "外部检索", type: "search" },
   { key: "all", label: "全部收录", type: "preset" },
 ];
 
@@ -114,6 +116,7 @@ export function GlobalSearchModal({
   onSelectItem,
   onViewAllItems,
   onViewAllRebang,
+  onExternalSearch,
   onJumpChannel,
 }: {
   storageScope: string;
@@ -122,6 +125,7 @@ export function GlobalSearchModal({
   onSelectItem: (item: Item) => void;
   onViewAllItems: (query: string) => void;
   onViewAllRebang: (query: string) => void;
+  onExternalSearch?: (query: string) => void;
   onJumpChannel: (channel: QuickChannel) => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -743,13 +747,30 @@ export function GlobalSearchModal({
             </span>
           </div>
           {debounced && (
-            <button
-              type="button"
-              onClick={triggerViewAllItems}
-              className="font-medium text-accent hover:underline"
-            >
-              {t("以「{q}」进入全部收录 →", { q: debounced })}
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {onExternalSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    recordHistory(debounced);
+                    onClose();
+                    onExternalSearch(debounced);
+                  }}
+                  className="inline-flex items-center gap-1 font-medium text-ink-600 hover:text-accent"
+                  title={t("外部资源检索（第三方来源，未经验证）")}
+                >
+                  <Globe size={11} />
+                  {t("外部检索")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={triggerViewAllItems}
+                className="font-medium text-accent hover:underline"
+              >
+                {t("以「{q}」进入全部收录 →", { q: debounced })}
+              </button>
+            </div>
           )}
         </div>
       </div>
