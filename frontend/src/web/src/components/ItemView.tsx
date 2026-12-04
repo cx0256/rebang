@@ -370,8 +370,7 @@ export function CompactRow({
       onClick={() => onOpen(item)}
       data-read={item.read}
       className={
-        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:pr-5 sm:pl-5 " +
-        (isOffline ? "py-2 sm:py-2.5 " : "py-3 sm:py-3 ") +
+        "resource-row group grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1 border-b border-ink-100 py-3 pr-3 pl-3 transition-colors last:border-b-0 sm:flex sm:items-center sm:gap-x-3 sm:gap-y-0 sm:py-3 sm:pr-5 sm:pl-5 " +
         (selected ? "bg-surface-hover " : "hover:bg-surface-hover ") +
         (aiRejected
           ? "shadow-[inset_3px_0_0_0_var(--color-alert)] bg-alert-subtle/15 "
@@ -406,7 +405,7 @@ export function CompactRow({
 
       {/* 主信息 */}
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <button
             type="button"
             onClick={(event) => { event.stopPropagation(); onOpen(item); }}
@@ -452,7 +451,7 @@ export function CompactRow({
 
         {isOffline && !aiRejected ? (
           /* 实物福利高密度第二行：来源/平台/渠道/多源 与 单行 AI 分析同排融合，桌面端严格压缩到 2 行 */
-          <div className="row-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-tight text-ink-500 sm:flex-nowrap">
+          <div className="row-meta mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] text-ink-500 sm:flex-nowrap">
             <div className="flex shrink-0 items-center gap-1">
               <span className="max-w-[110px] truncate font-medium text-ink-700" title={name}>
                 {displaySourceName}
@@ -502,7 +501,7 @@ export function CompactRow({
             {showSummary && item.ai?.reason && (
               <div
                 title={aiTip}
-                className="row-summary flex min-w-0 flex-1 items-center gap-1 text-[11.5px] text-ink-500"
+                className="row-summary flex min-w-0 flex-1 items-center gap-1 text-[12px] text-ink-500"
               >
                 <span className="shrink-0 text-ink-300" aria-hidden="true">·</span>
                 <Sparkles size={11} className="shrink-0 text-deal/85" aria-hidden="true" />

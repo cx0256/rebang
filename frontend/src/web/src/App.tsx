@@ -1592,7 +1592,7 @@ export function App() {
           onClick={() => setGlobalSearchOpen(true)}
           title={t("全站搜索资源、福利、新闻、热榜（按 / 或 Ctrl+K 打开）")}
           aria-label={t("全站搜索")}
-          className="hidden h-8 w-full items-center gap-2 rounded-md border border-ink-200 bg-surface px-2.5 text-left text-[12px] text-ink-400 transition-colors hover:border-ink-300 hover:bg-surface-hover hover:text-ink-700 lg:flex"
+          className="hidden h-8 w-full shrink-0 items-center gap-2 rounded-md border border-ink-200 bg-surface px-2.5 text-left text-[12px] text-ink-400 transition-colors hover:border-ink-300 hover:bg-surface-hover hover:text-ink-700 lg:flex"
         >
           <Search size={14} className="shrink-0 text-ink-400" />
           <span className="min-w-0 flex-1 truncate">{t("全站搜索…")}</span>

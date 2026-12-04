@@ -184,6 +184,7 @@ html[data-theme="dark"] {
 
 /* Dense reading surfaces, calm configuration surfaces — not one density for every task. */
 .workspace-rail { scrollbar-gutter: stable; }
+.workspace-rail > * { flex-shrink: 0; }
 .workspace-rail nav button { min-height: 36px; }
 .workspace-rail nav button[aria-current="page"] {
   background: var(--color-brand-subtle);
